@@ -1,7 +1,11 @@
 # DocFlow 文流 · 智能文档整理（重构版）
 
+![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue) ![Status: Source Available](https://img.shields.io/badge/Status-Source%20Available-lightgrey)
+
 本地优先的文档自动整理工具：文件进目录，自动识别、重命名、分类、归档；拿不准的交人工；
 台账对账、邮箱收件、目录监控无人值守。**机器处理确定的事，人处理不确定的事。**
+
+**作者**：yunyun123111 · **许可**：[PolyForm Noncommercial License 1.0.0](LICENSE)（非商业使用，转卖收费须授权）· 详见文末「作者与许可」
 
 本工程是隔壁 `smart-document-organizer` 的重新设计版，功能对齐并增强，安全与体验重点修复；
 原版代码零改动，两库可并存（注意别同时占用 8000 端口）。
@@ -205,3 +209,33 @@ docflow/
 - `data/` 与 `.env` 已在 `.gitignore` 中，绝不提交。
 - 局域网模式务必使用访问密码；令牌过期后重新登录即可。
 - “删除”一律进回收站并离开文档库；恢复回原状态，彻底删除需显式 confirm。
+
+## 作者与许可
+
+| 项 | 内容 |
+|---|---|
+| 作者 | yunyun123111（<https://github.com/yunyun123111>） |
+| 版权 | © 2026 yunyun123111 · 保留所有权利 |
+| 许可证 | [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) |
+| 中文摘要 | [`LICENSE.zh.txt`](LICENSE.zh.txt)（以英文原文 `LICENSE` 为准） |
+
+**本项目是「源码可见（source-available）」，不是通常意义上的「开源」**：OSI 的开源定义不允许限制商用，因此 PolyForm Noncommercial 属于源码可见许可。公开源码 ≠ 可以拿去卖。
+
+- ✅ **允许**：个人 / 家庭 / 学生 / 研究者 / 非营利组织的非商业用途；本机自行部署、学习、修改、调试；提交 issue 与改进建议。
+- ❌ **禁止**：出售、转卖、打包收费分发、嵌入收费产品或订阅、以本软件为主要卖点牟利、去除版权与许可声明后分发。以上行为须事先取得作者**书面授权**。
+- ⚠️ 分发副本时必须连同 `LICENSE`、`LICENSE.zh.txt` 与全部版权 / 许可声明一起保留，不得删改。`packaging/release.ps1` 已把「许可证缺失」设为硬失败，缺文件就不出货。
+- 程序内署名位置：应用内「关于与授权」页、浏览器标签与图标、MSI 安装向导许可页与 exe 属性、FastAPI `/docs`、本 README 与 `LICENSE`。
+- 首次运行会在本机数据目录生成安装指纹（形如 `DF-XXXX-XXXX`）并展示在关于页：仅在本机生成、不联网上传、不含任何文档内容，用于授权核实与举证。
+- 商业授权、企业内部署等非商业许可覆盖不到的场景，请通过 GitHub 联系作者获取书面授权。
+
+## 分发给别人
+
+**别直接压缩整个项目目录**——那样会把 `.git/`（全部历史）、`data/`（你的真实文档与数据库）和
+`.env`（你填过的 API Key / 访问密码 / 邮箱密码）一起发给对方。
+
+正确做法是发**桌面版包**：`.\packaging\release.ps1` 产出的 `release\DocFlow-Desktop-v<版本>.zip`
+只含 `dist\DocFlow`（程序 + 内置运行时 + `LICENSE` + 使用说明），对方双击 `DocFlow.exe` 即用，
+数据落在他们自己的 `%LOCALAPPDATA%\DocFlow`，与你的机器无关。
+
+需要「每个接收方一份独立编号」以便定位泄露来源时，见 `LICENSE.zh.txt` 第六条与
+`data/install.json` 的 `licensee` 字段（当前统一包形态下为空，预留未启用）。

@@ -1,11 +1,16 @@
 <script setup lang="ts">
-import { FolderOpened, InfoFilled, Moon, Search, Sunny } from '@element-plus/icons-vue'
+import { InfoFilled, Moon, Search, Sunny } from '@element-plus/icons-vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import http, { TOKEN_KEY, desktop } from './api/client'
 import SelfCheckPanel from './components/SelfCheckPanel.vue'
 import SideMenu from './components/SideMenu.vue'
+import BrandLogo from './components/BrandLogo.vue'
 import { useResponsive } from './composables/useResponsive'
+
+// 侧栏与登录框的署名写死为静态文本，不走 /api/system/brand：
+// 一是密码模式下接口要先登录，二是后端不可达时署名也必须照常显示。
+const BRAND_FOOT = '© 2026 yunyun123111 · 非商业使用'
 
 const router = useRouter()
 const route = useRoute()
@@ -145,8 +150,7 @@ onBeforeUnmount(() => {
     <div class="shell">
       <aside v-if="!isCompact()" class="aside" :class="{ mini: collapsed }">
         <div class="brand" @click="collapsed = !collapsed" :title="collapsed ? '展开导航' : '收起导航'">
-          <span class="brand-mark"><el-icon :size="17"><FolderOpened /></el-icon></span>
-          <span v-if="!collapsed" class="brand-name">DocFlow <small>文流</small></span>
+          <BrandLogo :size="32" :show-text="!collapsed" />
         </div>
         <SideMenu :collapsed="collapsed" :badges="badges" />
         <div v-if="!collapsed" class="aside-foot">
@@ -157,8 +161,9 @@ onBeforeUnmount(() => {
             <button class="help-btn" @click="helpOpen = true">查看快捷键</button>
           </div>
           <div class="aside-ver muted">{{ runtimeLabel }}</div>
+          <div class="aside-copy muted">{{ BRAND_FOOT }}</div>
         </div>
-        <div v-else class="aside-ver mini" :title="runtimeLabel"><span class="ver-dot" /></div>
+        <div v-else class="aside-ver mini" :title="`${runtimeLabel} · ${BRAND_FOOT}`"><span class="ver-dot" /></div>
       </aside>
 
       <el-container class="main-wrap">
@@ -245,8 +250,7 @@ onBeforeUnmount(() => {
 
       <el-drawer v-model="navOpen" direction="ltr" size="238px" :with-header="false" class="nav-drawer">
         <div class="brand" @click="navOpen = false">
-          <span class="brand-mark"><el-icon :size="17"><FolderOpened /></el-icon></span>
-          <span class="brand-name">DocFlow <small>文流</small></span>
+          <BrandLogo :size="32" />
         </div>
         <SideMenu :badges="badges" @navigate="navOpen = false" />
       </el-drawer>
@@ -255,6 +259,7 @@ onBeforeUnmount(() => {
                  :show-close="false">
         <el-input v-model="password" type="password" placeholder="访问密码" show-password @keyup.enter="doLogin" />
         <div v-if="loginError" class="err">{{ loginError }}</div>
+        <p class="login-foot">{{ BRAND_FOOT }}</p>
         <template #footer><el-button type="primary" @click="doLogin">进入</el-button></template>
       </el-dialog>
     </div>
@@ -271,13 +276,10 @@ onBeforeUnmount(() => {
 .aside.mini { width: var(--df-side-w-mini); }
 .brand { display: flex; align-items: center; gap: 10px; padding: 20px 18px 14px; cursor: pointer;
   white-space: nowrap; }
-.brand-mark { flex: 0 0 32px; width: 32px; height: 32px; border-radius: 11px; display: grid; place-items: center;
-  background: var(--df-green); color: #fff; box-shadow: 0 10px 18px -10px rgba(62, 183, 90, .9); }
 .aside.mini .brand { justify-content: center; padding: 20px 0 14px; }
-.brand-name { font-weight: 700; font-size: 15.5px; color: var(--df-ink); letter-spacing: .2px; }
-.brand-name small { opacity: .5; font-weight: 400; font-size: 12px; }
 .aside-foot { margin-top: auto; padding: 12px 14px 16px; }
 .aside-ver { font-size: 11.5px; white-space: nowrap; padding-top: 10px; }
+.aside-copy { font-size: 11px; color: var(--df-muted); white-space: nowrap; padding-top: 2px; }
 .aside-ver.mini { margin-top: auto; text-align: center; padding: 0 0 16px; }
 .ver-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
   background: var(--df-tint-2); box-shadow: 0 0 0 3px var(--df-tint); }
@@ -342,6 +344,7 @@ html.dark .help-btn { background: #eef7e6; color: #12281a; }
 .break { word-break: break-all; }
 .op { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 .err { color: var(--el-color-danger); margin-top: 8px; font-size: 13px; }
+.login-foot { margin: 12px 0 0; font-size: 11.5px; color: var(--df-muted); text-align: center; }
 
 .main { background: transparent; padding: 4px 26px 26px; overflow: auto; }
 .nav-drawer .el-drawer__body { padding: 0; background: var(--df-surface); height: 100%; }

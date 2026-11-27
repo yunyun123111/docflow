@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.config import VERSION, settings
 from backend.database import init_db
+from backend.services import brand
 from backend.security import require_access
 from backend.utils.logger import get_logger, setup_logging
 
@@ -71,7 +72,18 @@ async def lifespan(app: FastAPI):
     logger.info("=== %s 退出 ===", settings.APP_NAME)
 
 
-app = FastAPI(title="DocFlow API", version=VERSION, lifespan=lifespan)
+app = FastAPI(
+    title="DocFlow API",
+    # Swagger /docs 也带署名与许可：直接 clone 仓库跑起来也删不掉版权信息
+    description=(
+        f"{brand.APP_SUBTITLE} · {brand.COPYRIGHT_LINE} · "
+        f"{brand.LICENSE_NAME}（禁止商用，转卖须取得作者授权）"
+    ),
+    version=VERSION,
+    lifespan=lifespan,
+    contact={"name": brand.AUTHOR, "url": brand.REPO_URL},
+    license_info={"name": brand.LICENSE_NAME, "url": brand.LICENSE_URL},
+)
 
 _auth = [Depends(require_access)]
 

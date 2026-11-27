@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
   Collection, DataLine, Delete, Document, FolderOpened, Money,
-  Setting, Tickets, Tools, Box,
+  Setting, Tickets, Tools, Box, InfoFilled,
 } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 
@@ -29,7 +29,13 @@ const GROUPS = [
       { path: '/logs', label: '操作日志', icon: Document },
     ],
   },
-  { caption: '设置', items: [{ path: '/settings', label: '设置', icon: Setting }] },
+  {
+    caption: '设置',
+    items: [
+      { path: '/settings', label: '设置', icon: Setting },
+      { path: '/about', label: '关于与授权', icon: InfoFilled },
+    ],
+  },
 ]
 </script>
 

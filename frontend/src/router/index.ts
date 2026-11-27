@@ -12,6 +12,7 @@ const routes: any[] = [
   { path: '/recycle', component: () => import('../views/RecycleView.vue'), meta: { title: '回收站', sub: '软删除都在这里，保留期内可恢复' } },
   { path: '/logs', component: () => import('../views/LogsView.vue'), meta: { title: '操作日志', sub: '每一步操作都留了痕' } },
   { path: '/settings', component: () => import('../views/SettingsView.vue'), meta: { title: '设置', sub: '目录、阈值、OCR/AI、自检与维护' } },
+  { path: '/about', component: () => import('../views/AboutView.vue'), meta: { title: '关于与授权', sub: '作者、许可证与本机安装指纹' } },
 ]
 
 export default createRouter({ history: createWebHistory(), routes })

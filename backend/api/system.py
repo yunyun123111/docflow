@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from backend.config import runtime_info, settings
 from backend.database import get_db
-from backend.services import email_ingest, selfcheck, watcher
+from backend.services import brand, email_ingest, selfcheck, watcher
 from backend.services.pipeline import pipeline
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -44,6 +44,24 @@ def info(request: Request):
         "data_free_mb": int(__import__("shutil").disk_usage(str(runtime_info()["data_dir"])).free / 2**20),
     })
     return ri
+
+
+@router.get("/brand")
+def brand_info():
+    """品牌与授权信息：产品名、作者、许可证、安装指纹（供「关于与授权」页使用）。
+
+    只返回授权相关的公开信息，不含配置密钥、路径与任何文档数据。
+    """
+    return brand.brand_info()
+
+
+@router.get("/license")
+def license_text():
+    """许可证原文：直接回读随包的 LICENSE / LICENSE.zh.txt。
+
+    前端不另存副本，避免界面文本与真实许可证文件不同步。
+    """
+    return brand.license_texts()
 
 
 @router.get("/selfcheck")
