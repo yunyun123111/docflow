@@ -11,12 +11,41 @@
 - OCR（rapidocr + onnxruntime + opencv）与 PDF（PyMuPDF）都打进包里，装完即用，不联网下载。
 """
 import os
+import re
 
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 ROOT = os.path.abspath(os.path.dirname(SPECPATH))  # SPECPATH = packaging/
 APP_NAME = "DocFlow"
-VERSION = "2.4.0"
+VERSION_INFO = os.path.join(ROOT, "packaging", "version_info.txt")
+
+
+def _resolve_version():
+    """版本号唯一真源是 backend/config.py 的 VERSION，这里只校验，不再抄一份常量。
+
+    以前这里写着 VERSION = "2.4.0"，既没人用也没人更新，很快就和实际版本脱节。
+    现在从 config.py 读版本号，并核对 version_info.txt 的 FileVersion/ProductVersion，
+    对不上就直接让打包失败，免得 exe 属性面板带着旧版本号出货。
+    """
+    with open(os.path.join(ROOT, "backend", "config.py"), encoding="utf-8") as fh:
+        found = re.search(r"(?m)^VERSION\s*=\s*['\"]([^'\"]+)['\"]", fh.read())
+    if not found:
+        raise SystemExit("docflow.spec: backend/config.py 里没找到 VERSION")
+    version = found.group(1)
+    with open(VERSION_INFO, encoding="utf-8") as fh:
+        info = fh.read()
+    for key in ("FileVersion", "ProductVersion"):
+        got = re.search(r"StringStruct\('%s',\s*'([^']*)'\)" % key, info)
+        if not got or got.group(1) != version:
+            raise SystemExit(
+                "docflow.spec: version_info.txt 的 %s=%r 与 config.py 的 VERSION=%s 不一致；"
+                "跑 packaging/release.ps1 会自动重写 version_info.txt"
+                % (key, got.group(1) if got else None, version)
+            )
+    return version
+
+
+VERSION = _resolve_version()
 
 hiddenimports = [m for m in collect_submodules("backend") if "tests" not in m]
 hiddenimports += [
@@ -40,6 +69,12 @@ hiddenimports += collect_submodules("webview")
 hiddenimports += collect_submodules("rapidocr_onnxruntime")
 
 datas = [(os.path.join(ROOT, "frontend", "dist"), os.path.join("frontend", "dist"))]
+# 许可证打进 _internal（= 打包后的 config.RES_DIR），
+# 「关于与授权」页的许可全文由后端回读该目录，缺失只会显示「未找到 LICENSE 文件」
+for _lic in ("LICENSE", "LICENSE.zh.txt"):
+    _lic_path = os.path.join(ROOT, _lic)
+    if os.path.exists(_lic_path):
+        datas.append((_lic_path, "."))
 datas += collect_data_files("rapidocr_onnxruntime")      # *.onnx 模型 + default_config.yaml
 datas += collect_data_files("webview")                   # win32 JS/C# 资源
 datas += collect_data_files("pythonnet")
@@ -80,7 +115,7 @@ exe = EXE(
     console=False,                       # 桌面形态：不弹黑框
     disable_windowed_traceback=False,
     icon=os.path.join(ROOT, "packaging", "app.ico"),
-    version=os.path.join(ROOT, "packaging", "version_info.txt"),
+    version=VERSION_INFO,
 )
 
 coll = COLLECT(

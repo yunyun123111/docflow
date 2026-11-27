@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MSI 数据库使用 GBK 代码页，支持中文产品名、文件名和提示语。 -->
+<WixLocalization Culture="en-us" Codepage="936" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+  <String Id="DocFlowPlaceholder">DocFlow</String>
+</WixLocalization>

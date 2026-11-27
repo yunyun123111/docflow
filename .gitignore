@@ -22,3 +22,4 @@ release/
 
 dist/
 build/
+.workbuddy/

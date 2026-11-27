@@ -49,11 +49,12 @@ VSVersionInfo(
   kids=[
     StringFileInfo([
       StringTable('080404B0', [
-        StringStruct('CompanyName', 'DocFlow'),
+        StringStruct('CompanyName', 'yunyun123111'),
         StringStruct('FileDescription', 'DocFlow 文流 · 智能文档整理'),
         StringStruct('FileVersion', '$version'),
         StringStruct('InternalName', 'DocFlow'),
-        StringStruct('LegalCopyright', '本地优先，数据不出机器'),
+        StringStruct('LegalCopyright', '(c) 2026 yunyun123111. All rights reserved.'),
+        StringStruct('LegalTrademarks', 'PolyForm Noncommercial License 1.0.0'),
         StringStruct('OriginalFilename', 'DocFlow.exe'),
         StringStruct('ProductName', 'DocFlow'),
         StringStruct('ProductVersion', '$version')
@@ -64,6 +65,20 @@ VSVersionInfo(
 )
 "@
 [IO.File]::WriteAllText($vtxt, $info, (New-Object System.Text.UTF8Encoding($false)))
+
+# ---------- 2b. 其他写死版本号的地方：同样以 config.py 为准就地同步 ----------
+# 这几个文件以前各自抄过一份版本号，抄完就忘了更新，所以交给发布脚本统一改写。
+function Sync-VersionField([string]$path, [string]$pattern, [string]$repl, [int]$count, [bool]$withBom) {
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    $text = [IO.File]::ReadAllText($path)
+    $updated = ([regex]$pattern).Replace($text, $repl, $count)
+    if ($updated -ceq $text) { return }
+    [IO.File]::WriteAllText($path, $updated, (New-Object System.Text.UTF8Encoding($withBom)))
+    Write-Host ("    {0} -> {1}" -f (Split-Path $path -Leaf), $version)
+}
+Sync-VersionField (Join-Path $root "frontend\package.json")      '("version"\s*:\s*")[\d.]*(")' "`${1}$version`${2}" 1 $false
+Sync-VersionField (Join-Path $root "frontend\package-lock.json") '("version"\s*:\s*")[\d.]*(")' "`${1}$version`${2}" 2 $false
+Sync-VersionField (Join-Path $PSScriptRoot "使用说明.txt")        '(便携版 v)[\d.]+'            "`${1}$version"      1 $true
 
 # ---------- 3. 构建前端 + PyInstaller 打包 ----------
 if ($SkipPackage) {
@@ -97,6 +112,13 @@ if (-not (Test-Path (Join-Path $dist "DocFlow.exe"))) { throw "产物缺失：$d
 # 分享包附带使用说明：接收方双击 exe 即可上手
 $noteSrc = Join-Path $PSScriptRoot "使用说明.txt"
 if (Test-Path $noteSrc) { Copy-Item $noteSrc (Join-Path $dist "使用说明.txt") -Force }
+# 许可证必须随包：「关于与授权」页的许可全文由后端回读该文件，
+# 且 PolyForm Noncommercial 要求分发时一并保留许可与版权声明 —— 缺了就不出货。
+foreach ($lic in @('LICENSE', 'LICENSE.zh.txt')) {
+    $lp = Join-Path $root $lic
+    if (Test-Path $lp) { Copy-Item $lp (Join-Path $dist $lic) -Force }
+    else { throw "缺少 $lic：分发副本必须附带许可与版权声明，不能出货" }
+}
 # ---------- 4. 压 zip + 生成 latest.json ----------
 Step "[4/5] 压缩桌面版 -> release\DocFlow-Desktop-$tag.zip"
 if (-not (Test-Path $relDir)) { New-Item -ItemType Directory -Force -Path $relDir | Out-Null }

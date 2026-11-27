@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?define UpgradeCode = "ADB1F71B-A593-4762-B2E3-CD292CD00383" ?>
+
+  <Product Id="*"
+           Name="DocFlow 文流"
+           Language="1033"
+           Codepage="936"
+           Version="$(var.ProductVersion)"
+           Manufacturer="yunyun123111"
+           UpgradeCode="$(var.UpgradeCode)">
+    <Package InstallerVersion="200"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Description="DocFlow 文流 · 智能文档整理"
+             Comments="本地优先，数据不出机器 · Copyright (c) 2026 yunyun123111 · PolyForm Noncommercial License 1.0.0" />
+
+    <!-- 升级时保留 %LOCALAPPDATA%\DocFlow 下的用户数据 -->
+    <MajorUpgrade DowngradeErrorMessage="已安装更高版本的 DocFlow，安装已终止。"
+                  Schedule="afterInstallExecute" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="DocFlowIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="DocFlowIcon" />
+    <CustomAction Id="SetARPINSTALLLOCATION" Property="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" />
+    <InstallExecuteSequence>
+      <Custom Action="SetARPINSTALLLOCATION" After="CostFinalize" />
+    </InstallExecuteSequence>
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.NoticeRtf)" />
+    <UIRef Id="WixUI_InstallDir" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFilesFolder">
+        <Directory Id="INSTALLFOLDER" Name="DocFlow" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="DocFlowProgramsFolder" Name="DocFlow" />
+      </Directory>
+      <Directory Id="DesktopFolder" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="StartMenuShortcut" Guid="*">
+        <Shortcut Id="StartMenuDocFlow"
+                  Directory="DocFlowProgramsFolder"
+                  Name="DocFlow"
+                  Description="DocFlow 文流 · 智能文档整理"
+                  Target="[INSTALLFOLDER]DocFlow.exe"
+                  Icon="DocFlowIcon"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveStartMenuFolder"
+                      Directory="DocFlowProgramsFolder"
+                      On="uninstall" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\DocFlow\Shortcuts"
+                       Name="StartMenu"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+      <Component Id="DesktopShortcut" Guid="*">
+        <Shortcut Id="DesktopDocFlow"
+                  Directory="DesktopFolder"
+                  Name="DocFlow"
+                  Description="DocFlow 文流 · 智能文档整理"
+                  Target="[INSTALLFOLDER]DocFlow.exe"
+                  Icon="DocFlowIcon"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\DocFlow\Shortcuts"
+                       Name="Desktop"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="MainFeature"
+             Title="DocFlow"
+             Description="DocFlow 文流 · 智能文档整理"
+             Level="1"
+             Display="expand"
+             ConfigurableDirectory="INSTALLFOLDER">
+      <ComponentGroupRef Id="DocFlowFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+  </Product>
+</Wix>

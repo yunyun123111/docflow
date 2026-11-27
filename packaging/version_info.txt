@@ -13,11 +13,12 @@ VSVersionInfo(
   kids=[
     StringFileInfo([
       StringTable('080404B0', [
-        StringStruct('CompanyName', 'DocFlow'),
+        StringStruct('CompanyName', 'yunyun123111'),
         StringStruct('FileDescription', 'DocFlow 文流 · 智能文档整理'),
         StringStruct('FileVersion', '2.4.1'),
         StringStruct('InternalName', 'DocFlow'),
-        StringStruct('LegalCopyright', '本地优先，数据不出机器'),
+        StringStruct('LegalCopyright', '(c) 2026 yunyun123111. All rights reserved.'),
+        StringStruct('LegalTrademarks', 'PolyForm Noncommercial License 1.0.0'),
         StringStruct('OriginalFilename', 'DocFlow.exe'),
         StringStruct('ProductName', 'DocFlow'),
         StringStruct('ProductVersion', '2.4.1')
