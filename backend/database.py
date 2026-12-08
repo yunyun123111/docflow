@@ -50,12 +50,170 @@ CREATE TRIGGER IF NOT EXISTS documents_fts_au AFTER UPDATE ON document_texts BEG
 END;
 """
 
+SMART_SEARCH_VIEWS_DDL = """
+DROP VIEW IF EXISTS v_company_summary;
+DROP VIEW IF EXISTS v_contract_summary;
+DROP VIEW IF EXISTS v_doc_facts;
+
+CREATE VIEW v_doc_facts AS
+SELECT
+    d.id AS doc_id,
+    COALESCE(NULLIF(d.current_filename, ''), d.original_filename) AS file_name,
+    COALESCE(NULLIF(d.current_path, ''), d.original_path) AS file_path,
+    d.document_type AS doc_type,
+    d.status AS status,
+    COALESCE(d.has_seal, 0) AS is_stamped,
+    COALESCE(
+        NULLIF(MAX(CASE WHEN df.name = '对方单位' THEN df.value END), ''),
+        NULLIF(b.customer, ''),
+        ''
+    ) AS counterparty,
+    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(TRIM(COALESCE(
+        NULLIF(MAX(CASE WHEN df.name = '对方单位' THEN df.value END), ''),
+        NULLIF(b.customer, ''),
+        ''
+    )), ' ', ''), '（', ''), '）', ''), '(', ''), ')', '') AS counterparty_norm,
+    COALESCE(NULLIF(MAX(CASE WHEN df.name = '公司名称' THEN df.value END), ''), b.our_entity, '') AS our_company,
+    COALESCE(
+        NULLIF(MAX(CASE WHEN df.name = '合同编号' THEN df.value END), ''),
+        NULLIF(bi.contract_no, ''),
+        NULLIF(b.contract_key, ''),
+        ''
+    ) AS contract_no,
+    COALESCE(MAX(CASE WHEN df.name = '日期' THEN df.value END), '') AS biz_date,
+    ROUND(COALESCE(
+        CASE
+            WHEN REPLACE(REPLACE(REPLACE(COALESCE(MAX(CASE WHEN df.name = '金额' THEN df.value END), ''), ',', ''), '￥', ''), '¥', '') GLOB '*[0-9]*'
+            THEN CAST(REPLACE(REPLACE(REPLACE(MAX(CASE WHEN df.name = '金额' THEN df.value END), ',', ''), '￥', ''), '¥', '') AS REAL)
+            ELSE 0.0
+        END,
+        0.0
+    ), 2) AS amount,
+    COALESCE(MAX(CASE WHEN df.name = '单价' THEN df.value END), '') AS unit_price,
+    b.id AS bundle_id,
+    COALESCE(bi.role, '') AS bundle_role,
+    COALESCE(b.direction, '') AS direction,
+    COALESCE(b.status, '') AS bundle_status,
+    d.created_at AS created_at,
+    d.archived_at AS archived_at
+FROM documents d
+LEFT JOIN document_fields df ON df.document_id = d.id
+LEFT JOIN bundle_items bi ON bi.document_id = d.id
+LEFT JOIN bundles b ON b.id = bi.bundle_id
+WHERE d.status NOT IN ('recycled', 'duplicate')
+GROUP BY d.id;
+
+CREATE VIEW v_contract_summary AS
+SELECT
+    f.contract_no AS contract_no,
+    MAX(f.counterparty) AS counterparty,
+    MAX(f.counterparty_norm) AS counterparty_norm,
+    MAX(f.direction) AS direction,
+    MAX(f.bundle_status) AS bundle_status,
+    MIN(CASE WHEN f.doc_type LIKE '%合同%' OR f.doc_type LIKE '%协议%' THEN NULLIF(f.biz_date, '') END) AS sign_date,
+    ROUND(COALESCE(MAX(CASE WHEN f.doc_type LIKE '%合同%' OR f.doc_type LIKE '%协议%' THEN f.amount END), 0.0), 2) AS contract_amount,
+    ROUND(SUM(CASE WHEN f.doc_type IN ('结算单', '出货单', '入库单', '提货单') THEN f.amount ELSE 0.0 END), 2) AS settled_amount,
+    ROUND(SUM(CASE WHEN f.doc_type = '发票' THEN f.amount ELSE 0.0 END), 2) AS invoiced_amount,
+    ROUND(SUM(CASE WHEN f.doc_type IN ('银行回单', '收付款凭证') THEN f.amount ELSE 0.0 END), 2) AS payment_amount,
+    COUNT(*) AS doc_count
+FROM v_doc_facts f
+WHERE f.status = 'archived' AND f.contract_no <> ''
+GROUP BY f.contract_no;
+
+CREATE VIEW v_company_summary AS
+SELECT
+    c.id AS company_id,
+    c.standard_name AS standard_name,
+    c.aliases AS aliases,
+    c.role AS role,
+    COALESCE(ct.contract_count, 0) AS contract_count,
+    ROUND(COALESCE(ct.total_contract_amount, 0.0), 2) AS total_contract_amount,
+    ROUND(COALESCE(st.total_settled_amount, 0.0), 2) AS total_settled_amount,
+    ROUND(COALESCE(iv.total_invoiced_amount, 0.0), 2) AS total_invoiced_amount,
+    ROUND(COALESCE(py.total_received, 0.0), 2) AS total_received,
+    ROUND(COALESCE(py.total_paid, 0.0), 2) AS total_paid,
+    ROUND(COALESCE(py.total_payment_amount, 0.0), 2) AS total_payment_amount,
+    COALESCE(dc.archived_doc_count, 0) AS archived_doc_count,
+    COALESCE(dc.need_review_count, 0) AS need_review_count,
+    COALESCE(lg.ledger_contract_count, 0) AS ledger_contract_count,
+    ROUND(COALESCE(lg.ledger_contract_amount, 0.0), 2) AS ledger_contract_amount,
+    ROUND(COALESCE(lg.ledger_settlement_total, 0.0), 2) AS ledger_settlement_total,
+    ROUND(COALESCE(lg.ledger_received_total, 0.0), 2) AS ledger_received_total
+FROM companies c
+LEFT JOIN (
+    SELECT counterparty_norm,
+           COUNT(*) AS contract_count,
+           SUM(amount) AS total_contract_amount
+    FROM v_doc_facts
+    WHERE status = 'archived'
+      AND counterparty_norm <> ''
+      AND (doc_type LIKE '%合同%' OR doc_type LIKE '%协议%')
+    GROUP BY counterparty_norm
+) ct ON c.normalized_name = ct.counterparty_norm
+LEFT JOIN (
+    SELECT counterparty_norm,
+           SUM(amount) AS total_settled_amount
+    FROM v_doc_facts
+    WHERE status = 'archived'
+      AND counterparty_norm <> ''
+      AND doc_type IN ('结算单', '出货单', '入库单', '提货单')
+    GROUP BY counterparty_norm
+) st ON c.normalized_name = st.counterparty_norm
+LEFT JOIN (
+    SELECT counterparty_norm,
+           SUM(amount) AS total_invoiced_amount
+    FROM v_doc_facts
+    WHERE status = 'archived'
+      AND counterparty_norm <> ''
+      AND doc_type = '发票'
+    GROUP BY counterparty_norm
+) iv ON c.normalized_name = iv.counterparty_norm
+LEFT JOIN (
+    SELECT counterparty_norm,
+           SUM(CASE WHEN direction = 'sale' THEN amount ELSE 0.0 END) AS total_received,
+           SUM(CASE WHEN direction = 'purchase' THEN amount ELSE 0.0 END) AS total_paid,
+           SUM(amount) AS total_payment_amount
+    FROM v_doc_facts
+    WHERE status = 'archived'
+      AND counterparty_norm <> ''
+      AND doc_type IN ('银行回单', '收付款凭证')
+    GROUP BY counterparty_norm
+) py ON c.normalized_name = py.counterparty_norm
+LEFT JOIN (
+    SELECT counterparty_norm,
+           SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END) AS archived_doc_count,
+           SUM(CASE WHEN status = 'need_review' THEN 1 ELSE 0 END) AS need_review_count
+    FROM v_doc_facts
+    WHERE counterparty_norm <> ''
+    GROUP BY counterparty_norm
+) dc ON c.normalized_name = dc.counterparty_norm
+LEFT JOIN (
+    SELECT REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(TRIM(COALESCE(customer, '')), ' ', ''), '（', ''), '）', ''), '(', ''), ')', '') AS customer_norm,
+           COUNT(*) AS ledger_contract_count,
+           SUM(COALESCE(amount, 0.0)) AS ledger_contract_amount,
+           SUM(COALESCE(settlement_total, 0.0)) AS ledger_settlement_total,
+           SUM(COALESCE(received_total, 0.0)) AS ledger_received_total
+    FROM ledger_rows
+    WHERE ledger_id = (SELECT MAX(id) FROM ledgers)
+      AND TRIM(COALESCE(customer, '')) <> ''
+    GROUP BY customer_norm
+) lg ON c.normalized_name = lg.customer_norm;
+"""
+
 
 # create_all 只建新表、不会给已存在的表加列；用户库已在用，所以加列必须显式补。
 # 只加不删，逐列 try/except，失败也只记日志——绝不因为一次补列失败而让程序起不来。
 ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("recon_runs", "source", "VARCHAR(12) NOT NULL DEFAULT 'ledger'"),
     ("recycle_items", "prev_status", "VARCHAR(20) NOT NULL DEFAULT ''"),
+    # 格式样本从「只有精确指纹」升级成「版式记忆」：多存三层特征，老样本先留空，
+    # 由 /api/memory/samples/backfill 重新解析补上（解析要走 OCR，不该拖慢启动）。
+    ("document_samples", "labels", "TEXT NOT NULL DEFAULT '{}'"),
+    ("document_samples", "grams", "TEXT NOT NULL DEFAULT '{}'"),
+    ("document_samples", "anchors", "TEXT NOT NULL DEFAULT '[]'"),
+    ("document_samples", "enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+    ("document_samples", "usage_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("document_samples", "note", "VARCHAR(500) NOT NULL DEFAULT ''"),
 ]
 
 
@@ -117,6 +275,7 @@ def init_db() -> None:
     raw = engine.raw_connection()
     try:
         raw.executescript(FTS_DDL)   # 触发器含 BEGIN/END，必须整段执行
+        raw.executescript(SMART_SEARCH_VIEWS_DDL)
         raw.commit()
     finally:
         raw.close()

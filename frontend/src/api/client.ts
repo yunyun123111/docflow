@@ -77,6 +77,11 @@ export const desktop = {
     if (!r?.ok && r?.error) ElMessage.warning(r.error)
     return !!r?.ok
   },
+  async openDocument(docId: number): Promise<boolean> {
+    const r = await this.api?.open_document?.(docId)
+    if (!r?.ok && r?.error) ElMessage.warning(r.error)
+    return !!r?.ok
+  },
   async quit(): Promise<void> {
     await this.api?.quit?.()
   },

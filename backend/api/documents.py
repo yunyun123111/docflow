@@ -176,13 +176,16 @@ def get_document_file(doc_id: int, db: Session = Depends(get_db), inline: bool =
     doc = db.get(Document, doc_id)
     if not doc:
         raise HTTPException(404, "文档不存在")
-    p = Path(doc.current_path or doc.original_path)
-    if not p.is_file():
-        raise HTTPException(404, "磁盘文件不存在")
     from backend.api.preview import _media_type
+    from backend.services import preview as pv
+    from backend.services.preview import PreviewError
 
+    try:
+        p = pv.resolve_path(doc.current_path or doc.original_path, db)
+    except PreviewError as exc:
+        raise HTTPException(404, str(exc)) from exc
     disp = "inline" if inline else "attachment"
-    return FileResponse(fs_path(p), filename=p.name, content_disposition_type=disp,
+    return FileResponse(fs_path(p), filename=doc.current_filename or p.name, content_disposition_type=disp,
                         media_type=_media_type(doc, p))
 
 
@@ -347,5 +350,11 @@ def export_zip(req: ExportZipRequest, db: Session = Depends(get_db)):
         finally:
             tmp.unlink(missing_ok=True)
 
-    headers = {"Content-Disposition": f'attachment; filename="{safe_zip}.zip"'}
+    from urllib.parse import quote
+
+    headers = {
+        "Content-Disposition": (
+            f"attachment; filename=\"documents.zip\"; filename*=UTF-8''{quote(f'{safe_zip}.zip')}"
+        )
+    }
     return StreamingResponse(_stream(), media_type="application/zip", headers=headers)

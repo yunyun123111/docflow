@@ -33,16 +33,17 @@ def detect_seal(image_bytes: bytes) -> bool:
 
 def check(path: Path, file_type: str) -> bool | None:
     from backend.config import settings
+    from backend.utils.fs import fs_path
 
     if not settings.SEAL_DETECT_ENABLED:
         return None
     try:
         if file_type == "image":
-            return detect_seal(path.read_bytes())
+            return detect_seal(Path(fs_path(path)).read_bytes())
         if file_type == "pdf":
             import fitz
 
-            with fitz.open(str(path)) as doc:
+            with fitz.open(fs_path(path)) as doc:
                 for page in list(doc)[:3]:
                     pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5))
                     if detect_seal(pix.tobytes("png")):

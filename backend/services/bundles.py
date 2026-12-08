@@ -399,8 +399,32 @@ def _doc_out(doc: Document, fields: dict[str, str], item: BundleItem) -> dict:
     }
 
 
+def _prefetch_bundles(db: Session, bundle_ids: list[int]
+                      ) -> tuple[dict[int, list[BundleItem]], dict[int, Document], dict[int, dict[str, str]]]:
+    """批量预加载多个业务包的条目、文档与字段，消除列表接口的 N+1 查询。"""
+    if not bundle_ids:
+        return {}, {}, {}
+    items_by_bundle: dict[int, list[BundleItem]] = {bid: [] for bid in bundle_ids}
+    doc_ids: set[int] = set()
+    for it in (db.query(BundleItem).filter(BundleItem.bundle_id.in_(bundle_ids))
+               .order_by(BundleItem.bundle_id, BundleItem.id).all()):
+        items_by_bundle.setdefault(it.bundle_id, []).append(it)
+        doc_ids.add(it.document_id)
+    if not doc_ids:
+        return items_by_bundle, {}, {}
+    docs_by_id = {
+        d.id: d for d in db.query(Document).filter(
+            Document.id.in_(doc_ids), Document.status != STATUS_RECYCLED).all()
+    }
+    fmap = field_map(db, list(docs_by_id))
+    return items_by_bundle, docs_by_id, fmap
+
+
 def bundle_report(db: Session, bundle: Bundle, reqs: dict[str, list[DocRequirement]] | None = None,
-                  diff_counts: dict[str, int] | None = None) -> dict:
+                  diff_counts: dict[str, int] | None = None,
+                  *,
+                  prefetched: tuple[list[BundleItem], dict[int, Document], dict[int, dict[str, str]]] | None = None,
+                  ) -> dict:
     """一个包的齐备度视图；分组键 = 合同锚点的归一化合同号。"""
     amount_close, contract_variants, norm_no, _, to_date, to_decimal = _helpers()
     from backend.services.fields import FIELD_AMOUNT, FIELD_CONTRACT_NO, FIELD_DATE
@@ -408,11 +432,16 @@ def bundle_report(db: Session, bundle: Bundle, reqs: dict[str, list[DocRequireme
                                                  _pay_words)
 
     reqs = reqs if reqs is not None else requirements_map(db)
-    items = sorted(items_of(db, bundle.id), key=lambda i: (0 if is_contract_role(i.role) else 1, i.id))
-    docs = {i.document_id: db.get(Document, i.document_id) for i in items}
-    docs = {k: v for k, v in docs.items()
-            if v is not None and v.status != STATUS_RECYCLED}
-    fmap = field_map(db, list(docs))
+    if prefetched is not None:
+        raw_items, docs, all_fmap = prefetched
+        items = sorted(raw_items, key=lambda i: (0 if is_contract_role(i.role) else 1, i.id))
+        fmap = all_fmap
+    else:
+        items = sorted(items_of(db, bundle.id), key=lambda i: (0 if is_contract_role(i.role) else 1, i.id))
+        docs = {i.document_id: db.get(Document, i.document_id) for i in items}
+        docs = {k: v for k, v in docs.items()
+                if v is not None and v.status != STATUS_RECYCLED}
+        fmap = field_map(db, list(docs))
 
     groups: dict[str, dict] = {}
     order: list[str] = []
@@ -567,25 +596,48 @@ def _latest_open_diff_counts(db: Session) -> dict[str, int]:
 
 
 def list_bundles(db: Session, q: str = "", state: str = "", limit: int = 200,
-                offset: int = 0) -> dict:
+                 offset: int = 0) -> dict:
     reqs = requirements_map(db)
     diff_counts = _latest_open_diff_counts(db)
+    cap = max(1, min(limit, 500))
+    off = max(0, offset)
     query = db.query(Bundle).order_by(Bundle.updated_at.desc(), Bundle.id.desc())
-    total_all = query.count()
-    rows = query.offset(offset).limit(min(limit, 500)).all()
-    items = []
+    if state in ("open", "settled"):
+        query = query.filter(Bundle.status == state)
+
+    need_python_filter = bool(q) or state in ("missing", "complete")
+    if not need_python_filter:
+        total = query.count()
+        rows = query.offset(off).limit(cap).all()
+        items_map, docs_by_id, fmap = _prefetch_bundles(db, [b.id for b in rows])
+        items = [
+            {k: v for k, v in bundle_report(
+                db, b, reqs, diff_counts,
+                prefetched=(items_map.get(b.id, []), docs_by_id, fmap),
+            ).items() if k != "groups"}
+            for b in rows
+        ]
+        return {"total": total, "items": items}
+
+    rows = query.all()
+    items_map, docs_by_id, fmap = _prefetch_bundles(db, [b.id for b in rows])
+    matched = []
+    q_low = q.lower()
     for b in rows:
-        rep = bundle_report(db, b, reqs, diff_counts)
+        rep = bundle_report(
+            db, b, reqs, diff_counts,
+            prefetched=(items_map.get(b.id, []), docs_by_id, fmap),
+        )
         hay = " ".join([rep["name"], rep["customer"], rep["our_entity"],
                         " ".join(rep["contract_nos"])]).lower()
-        if q and q.lower() not in hay:
+        if q_low and q_low not in hay:
             continue
         if state == "missing" and rep["complete"]:
             continue
         if state == "complete" and not rep["complete"]:
             continue
-        items.append({k: v for k, v in rep.items() if k != "groups"})
-    return {"total": total_all, "items": items}
+        matched.append({k: v for k, v in rep.items() if k != "groups"})
+    return {"total": len(matched), "items": matched[off: off + cap]}
 
 
 def get_bundle_detail(db: Session, bundle_id: int) -> dict:

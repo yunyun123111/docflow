@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from backend.utils.fs import fs_path
+
 EXT_TYPES = {
     ".pdf": "pdf", ".jpg": "image", ".jpeg": "image", ".png": "image",
     ".docx": "docx", ".doc": "doc", ".xlsx": "xlsx", ".xls": "xls",
@@ -44,7 +46,7 @@ def parse_file(path: Path) -> ParseResult:
 
 
 def _parse_text(path: Path) -> ParseResult:
-    raw = path.read_bytes()
+    raw = Path(fs_path(path)).read_bytes()
     for enc in ("utf-8-sig", "utf-8", "gbk", "gb18030"):
         try:
             return ParseResult(text=raw.decode(enc), pages=1)
@@ -56,29 +58,38 @@ def _parse_text(path: Path) -> ParseResult:
 def _parse_pdf(path: Path) -> ParseResult:
     import fitz
 
+    from backend.config import settings
+
     out: list[str] = []
     ocr_pages = 0
-    with fitz.open(str(path)) as doc:
+    ocr_skipped = 0
+    max_ocr = max(0, int(settings.OCR_MAX_PAGES))
+    with fitz.open(fs_path(path)) as doc:
         for page in doc:
             t = page.get_text("text").strip()
             if len(t) < 20 and OCR_AVAILABLE():
-                r = ocr_page_image(page)
-                if r:
-                    out.append(r)
-                    ocr_pages += 1
-                    continue
+                if ocr_pages < max_ocr:
+                    r = ocr_page_image(page)
+                    if r:
+                        out.append(r)
+                        ocr_pages += 1
+                        continue
+                else:
+                    ocr_skipped += 1
             out.append(t)
         pages = doc.page_count
     res = ParseResult(text="\n".join(out), pages=pages, ocr_used=ocr_pages > 0)
     if ocr_pages:
         res.warnings.append(f"{ocr_pages}/{pages} 页由 OCR 识别")
+    if ocr_skipped:
+        res.warnings.append(f"已达 OCR 页数上限（{max_ocr} 页），跳过 {ocr_skipped} 页扫描识别")
     return res
 
 
 def _parse_word(path: Path) -> ParseResult:
     import docx
 
-    d = docx.Document(str(path))
+    d = docx.Document(fs_path(path))
     parts = [p.text for p in d.paragraphs if p.text.strip()]
     for table in d.tables:
         for row in table.rows:
@@ -89,7 +100,7 @@ def _parse_word(path: Path) -> ParseResult:
 def _parse_excel(path: Path) -> ParseResult:
     import openpyxl
 
-    wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+    wb = openpyxl.load_workbook(fs_path(path), read_only=True, data_only=True)
     parts: list[str] = []
     for ws in wb.worksheets:
         parts.append(f"# {ws.title}")

@@ -2,7 +2,8 @@
 """品牌与授权信息：署名常量、安装指纹、许可证原文。
 
 三件事：
-1. 品牌常量：产品名、作者、许可证。改署名只需要改这里，
+1. 品牌常量：产品名、作者、许可证。常量本身不在本模块明文定义，
+   而是从 services/brand_guard.py 的署名封印里解码（防改名换皮）；
    后端接口、FastAPI 元数据、前端关于页全部引用本模块。
 2. 安装指纹：首次运行时在数据目录生成 install.json（随机 ID + 机器摘要），
    仅在「关于与授权」页展示，用于授权核实与举证。只在本机生成、只存本机、
@@ -27,25 +28,37 @@ from datetime import datetime
 from pathlib import Path
 
 from backend import config
+from backend.services import brand_guard
 
 # 刻意不在模块级绑定 BASE_DIR / RES_DIR / VERSION：测试与迁移工具会改这些值，
 # 早期绑定会让「读指纹」写到真实数据目录里去。
+#
+# 署名常量不在这里明文写死。真源是 packaging/gen_brand_guard.py 里的 IDENTITY，
+# 以「XOR + Base32 + HMAC 封印」的形式落在 services/brand_guard.py：
+#   改署名 -> 改 IDENTITY -> python packaging/gen_brand_guard.py -> 跑 tests/test_brand_guard.py
+# 手改封印块会让 HMAC 失配，程序拒绝运行，所以「查找替换作者名」这条路是走不通的。
+# 校验失败时这里只会拿到空串（不在导入期抛异常），由 brand_guard.enforce() 统一阻断并给出说明。
+try:
+    _IDENTITY: dict = brand_guard.identity()
+except brand_guard.BrandTamperError:
+    _IDENTITY = {}
+_ATTR: dict = brand_guard.attribution() if _IDENTITY else {}
 
-APP_TITLE_CN = "DocFlow 文流"
-APP_TITLE_EN = "DocFlow"
-APP_SUBTITLE = "本地优先的智能文档整理：机器处理确定的事，人处理不确定的事"
+APP_TITLE_CN = _IDENTITY.get("title_cn", "")
+APP_TITLE_EN = _IDENTITY.get("title_en", "")
+APP_SUBTITLE = _IDENTITY.get("subtitle", "")
 
-AUTHOR = "yunyun123111"
-AUTHOR_URL = "https://github.com/yunyun123111"
-REPO_URL = "https://github.com/yunyun123111/docflow"
-COPYHOLDER = "© 2026 yunyun123111"
-COPYRIGHT_LINE = f"{COPYHOLDER} · 保留所有权利"
+AUTHOR = _IDENTITY.get("author", "")
+AUTHOR_URL = _IDENTITY.get("author_url", "")
+REPO_URL = _IDENTITY.get("repo_url", "")
+COPYHOLDER = _ATTR.get("copyholder", "")
+COPYRIGHT_LINE = _ATTR.get("copyright_line", "")
 
-LICENSE_ID = "PolyForm-Noncommercial-1.0.0"
-LICENSE_NAME = "PolyForm Noncommercial License 1.0.0"
-LICENSE_URL = "https://polyformproject.org/licenses/noncommercial/1.0.0"
-LICENSE_NOTE = "本软件供非商业使用。出售、转卖、打包收费分发均须取得作者书面授权。"
-REQUIRED_NOTICE = f"Required Notice: Copyright 2026 {AUTHOR} ({REPO_URL})"
+LICENSE_ID = _IDENTITY.get("license_id", "")
+LICENSE_NAME = _IDENTITY.get("license_name", "")
+LICENSE_URL = _IDENTITY.get("license_url", "")
+LICENSE_NOTE = _IDENTITY.get("license_note", "")
+REQUIRED_NOTICE = _ATTR.get("required_notice", "")
 
 FINGERPRINT_PREFIX = "DF"
 
@@ -187,6 +200,7 @@ def reset_install_cache() -> None:
 def brand_info() -> dict:
     """关于页与品牌位所需的全部信息（不含任何密钥或个人文档数据）。"""
     info = get_install_info()
+    rep = brand_guard.report()
     return {
         "title": APP_TITLE_CN,
         "title_en": APP_TITLE_EN,
@@ -209,6 +223,14 @@ def brand_info() -> dict:
         "licensee": info.get("licensee", ""),
         "install_created_at": info.get("created_at", ""),
         "install_id_prefix": info["install_id"][:8],
+        # 授权自校验与版本时效：关于页据此显示徽标/横幅，接口细节见 /api/system/integrity
+        "integrity_verified": rep["verified"],
+        "integrity_blocked": rep["blocked"],
+        "integrity_warnings": rep["warning_count"],
+        "release_date": rep["release_date"],
+        "stale": rep["stale"],
+        "update_hint": rep["notice"],
+        "releases_url": brand_guard.official_channels().get("releases_url", ""),
     }
 
 

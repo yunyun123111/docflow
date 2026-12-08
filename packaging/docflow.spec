@@ -10,6 +10,7 @@
 - frontend/dist 作为数据打进 _internal，config.RES_DIR 在打包后正好指向那里。
 - OCR（rapidocr + onnxruntime + opencv）与 PDF（PyMuPDF）都打进包里，装完即用，不联网下载。
 """
+import glob
 import os
 import re
 
@@ -47,6 +48,13 @@ def _resolve_version():
 
 VERSION = _resolve_version()
 
+# ---- 可选：署名封印二进制化（先跑 packaging/build_brand_module.ps1）----
+# 生成过 brand_guard*.pyd 时，把该模块从 PYZ 字节码里剔除、改为携带二进制，
+# 让「作者名」不再以可读常量出现在解包产物中；没生成过则一切照旧。
+BRAND_PYD = None
+for _cand in sorted(glob.glob(os.path.join(ROOT, "backend", "services", "brand_guard*.pyd"))):
+    BRAND_PYD = _cand
+
 hiddenimports = [m for m in collect_submodules("backend") if "tests" not in m]
 hiddenimports += [
     "uvicorn.logging",
@@ -80,12 +88,22 @@ datas += collect_data_files("webview")                   # win32 JS/C# 资源
 datas += collect_data_files("pythonnet")
 datas += collect_data_files("pymupdf")
 binaries = collect_dynamic_libs("pythonnet")
+if BRAND_PYD:
+    hiddenimports = [m for m in hiddenimports if m != "backend.services.brand_guard"]
+    binaries = binaries + [(BRAND_PYD, os.path.join("backend", "services"))]
+    print(f"[docflow.spec] 已携带二进制署名封印：{BRAND_PYD}")
+else:
+    print("[docflow.spec] 未找到 brand_guard*.pyd，署名封印以字节码形式打包（可选强化："
+          "先跑 packaging/build_brand_module.ps1）")
 
 excludes = [
     "pytest", "_pytest", "tkinter", "IPython", "notebook", "matplotlib",
     "scipy", "pandas", "PyQt5", "PyQt6", "PySide2", "PySide6", "setuptools",
     "backend.tests", "tests",
 ]
+# 二进制封印存在时，源码版模块必须从依赖图里彻底摘掉，否则 PYZ 里的字节码会优先被导入
+if BRAND_PYD:
+    excludes = excludes + ["backend.services.brand_guard"]
 
 a = Analysis(
     [os.path.join(ROOT, "desktop_app.py")],

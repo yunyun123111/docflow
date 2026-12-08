@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
   Collection, DataLine, Delete, Document, FolderOpened, Money,
-  Setting, Tickets, Tools, Box, InfoFilled,
+  Search, Setting, Tickets, Tools, Box, InfoFilled, MagicStick,
 } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 
@@ -17,6 +17,7 @@ const GROUPS = [
       { path: '/organize', label: '整理', icon: Tools },
       { path: '/library', label: '文档库', icon: Collection },
       { path: '/review', label: '人工审核', icon: Tickets, badge: 'review' },
+      { path: '/smart-search', label: '智能查账', icon: Search },
       { path: '/reconciliation', label: '台账对账', icon: Money },
     ],
   },
@@ -25,6 +26,7 @@ const GROUPS = [
     items: [
       { path: '/bundles', label: '文档归集', icon: Box },
       { path: '/rules', label: '规则中心', icon: FolderOpened },
+      { path: '/memory', label: '自动学习', icon: MagicStick },
       { path: '/recycle', label: '回收站', icon: Delete },
       { path: '/logs', label: '操作日志', icon: Document },
     ],

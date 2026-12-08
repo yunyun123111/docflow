@@ -19,6 +19,7 @@ _lock = threading.Lock()
 _login_attempts: dict[str, deque] = defaultdict(deque)
 
 MAX_ATTEMPTS_PER_MINUTE = 8
+MAX_SESSIONS = 1000
 
 
 def _purge() -> None:
@@ -32,6 +33,9 @@ def issue_token() -> str:
     ttl = max(1, settings.SESSION_TTL_HOURS) * 3600
     with _lock:
         _purge()
+        if len(_sessions) >= MAX_SESSIONS:
+            oldest = min(_sessions, key=lambda k: _sessions[k])
+            _sessions.pop(oldest, None)
         _sessions[token] = time.time() + ttl
     return token
 
@@ -39,6 +43,11 @@ def issue_token() -> str:
 def revoke_token(token: str) -> None:
     with _lock:
         _sessions.pop(token, None)
+
+
+def revoke_all() -> None:
+    with _lock:
+        _sessions.clear()
 
 
 def check_session(token: str) -> bool:

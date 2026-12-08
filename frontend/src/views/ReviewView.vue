@@ -73,14 +73,17 @@ async function approve() {
   if (!d) return
   busy.value = true
   try {
-    await http.post(`/review/${d.id}/approve`, {
+    const r: any = await http.post(`/review/${d.id}/approve`, {
       category_id: pick.value.category_id,
       document_type: pick.value.document_type || null,
       filename: pick.value.filename || null,
       rename_template_id: pick.value.template_id,
       save_as_sample: saveSample.value,
     })
-    ElMessage.success(`#${d.id} 已归档${saveSample.value ? '并存为样例' : ''}`)
+    // 确认一次就该少审一次：把刚学到的东西说出来，用户才知道这套记忆在长
+    const got = r?.learning?.document_type
+      ? `，已记住「${r.learning.document_type}」带${(r.learning.require_fields || []).join('/')}的归档方式` : ''
+    ElMessage.success(`#${d.id} 已归档${saveSample.value ? '并存为样例' : ''}${got}`)
     await step(1)
     await loadQueue()
   } finally {

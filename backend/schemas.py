@@ -28,6 +28,27 @@ class ReviewApproveRequest(BaseModel):
     rename_template_id: int | None = None
 
 
+class SamplePatchRequest(BaseModel):
+    document_type: str | None = None
+    category_id: int | None = None
+    enabled: bool | None = None
+    note: str | None = None
+
+
+class TemplatePatchRequest(BaseModel):
+    category_id: int | None = None
+    require_fields: list[str] | None = None
+    enabled: bool | None = None
+    note: str | None = None
+
+
+class NamingPatternPatchRequest(BaseModel):
+    pattern: str | None = None
+    document_type: str | None = None
+    enabled: bool | None = None
+    note: str | None = None
+
+
 class BatchIds(BaseModel):
     ids: list[int]
 
@@ -116,6 +137,7 @@ class SettingsIn(BaseModel):
     allow_overwrite: bool | None = None
     recycle_retention_days: int | None = None
     max_workers: int | None = None
+    max_upload_mb: int | None = None
     ocr_enabled: bool | None = None
     ocr_max_pages: int | None = None
     ai_enabled: bool | None = None
@@ -199,3 +221,21 @@ class DocRequirementIn(BaseModel):
 
 class ResolveRequest(BaseModel):
     note: str = ""
+
+
+class SmartSearchQueryRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=500)
+    selected_company: str | None = None
+    include_all_companies: bool = False
+
+
+class CompanyIn(BaseModel):
+    standard_name: str = Field(min_length=1, max_length=200)
+    aliases: str = ""
+    role: str = "双边"
+
+
+class CompanyPatchRequest(BaseModel):
+    standard_name: str | None = None
+    aliases: str | None = None
+    role: str | None = None

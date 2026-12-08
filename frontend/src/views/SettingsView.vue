@@ -130,13 +130,37 @@ async function removeBackup(b: any) {
   backups.value = await http.get('/backup/list')
 }
 
+const restoreFileInput = ref<HTMLInputElement>()
+
 async function restore(b: any) {
   await ElMessageBox.confirm(
     `用「${b.filename}」恢复数据库？当前数据库会先自动备份一次，文件不会被覆盖。`,
     '恢复备份', { type: 'warning' },
   )
-  const r: any = await http.post('/backup/restore', { filename: b.filename })
-  ElMessage.success(`已恢复（${r.restored ?? ''}）`)
+  const r: any = await http.post(`/backup/restore/${encodeURIComponent(b.filename)}`)
+  const extra = r.pre_backup ? `（已自动备份为 ${r.pre_backup}）` : ''
+  ElMessage.success(`已恢复${extra}`)
+  await load()
+}
+
+function triggerRestoreUpload() {
+  restoreFileInput.value?.click()
+}
+
+async function onRestoreUpload(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  await ElMessageBox.confirm(
+    `确定用本地备份包「${file.name}」恢复？当前数据库会先自动备份一次。`,
+    '上传恢复备份', { type: 'warning' },
+  )
+  const fd = new FormData()
+  fd.append('file', file)
+  const r: any = await http.post('/backup/restore', fd)
+  const extra = r.pre_backup ? `，已自动备份为 ${r.pre_backup}` : ''
+  ElMessage.success(`已恢复（文档 ${r.restored_documents ?? 0} 份${extra}）`)
   await load()
 }
 
@@ -357,6 +381,8 @@ onActivated(load)
       <el-tab-pane label="备份与维护" name="backup">
         <div class="row" style="margin-bottom: 10px">
           <el-button type="primary" plain @click="createBackup">立即备份数据库</el-button>
+          <el-button plain @click="triggerRestoreUpload">上传备份包恢复</el-button>
+          <input ref="restoreFileInput" type="file" accept=".zip" hidden @change="onRestoreUpload" />
           <span class="muted hint">
             自动备份：{{ s.auto_backup.enabled ? `开启（保留 ${s.auto_backup.keep} 份）` : '关闭' }}
           </span>

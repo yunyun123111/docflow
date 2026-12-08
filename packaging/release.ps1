@@ -21,7 +21,7 @@ $relDir = Join-Path $root "release"
 function Step($m) { Write-Host $m -ForegroundColor Cyan }
 
 # ---------- 1. 读版本号（唯一来源：backend/config.py）----------
-Step "[1/5] 读取版本号 backend/config.py"
+Step "[1/6] 读取版本号 backend/config.py"
 $m = [regex]::Match((Get-Content $cfg -Raw), "(?m)^VERSION\s*=\s*['""]([^'""]+)['""]")
 if (-not $m.Success) { throw "config.py 里没找到 VERSION" }
 $version = $m.Groups[1].Value.Trim()
@@ -30,7 +30,7 @@ $tag = "v$version"
 Write-Host "    版本: $version  标签: $tag" -ForegroundColor Green
 
 # ---------- 2. 用版本号重生成 version_info.txt，杜绝漂移 ----------
-Step "[2/5] 重生成 packaging/version_info.txt（与版本号对齐）"
+Step "[2/6] 重生成 packaging/version_info.txt（与版本号对齐）"
 $p = $version.Split(".")
 $tup = "($($p[0]), $($p[1]), $($p[2]), 0)"
 $info = @"
@@ -81,11 +81,22 @@ Sync-VersionField (Join-Path $root "frontend\package-lock.json") '("version"\s*:
 Sync-VersionField (Join-Path $PSScriptRoot "使用说明.txt")        '(便携版 v)[\d.]+'            "`${1}$version"      1 $true
 
 # ---------- 3. 构建前端 + PyInstaller 打包 ----------
+# ---------- 3. 刷新署名封印：发布日期写进封印，顺带跑一遍授权自检 ----------
+# 封印里的 release_date 决定「版本过时提示」何时出现：不刷新就等于让用户更早看到旧版提示。
+Step "[3/6] 刷新署名封印 packaging/gen_brand_guard.py"
+Push-Location $root
+try {
+    & python packaging/gen_brand_guard.py --today
+    if ($LASTEXITCODE -ne 0) { throw "署名封印生成失败，中止发布" }
+    & python -m pytest tests/test_brand_guard.py -q
+    if ($LASTEXITCODE -ne 0) { throw "署名与授权自检未通过，中止发布" }
+} finally { Pop-Location }
+
 if ($SkipPackage) {
-    Step "[3/5] 跳过构建与打包，复用现有 dist\DocFlow"
+    Step "[4/6] 跳过构建与打包，复用现有 dist\DocFlow"
 } else {
     if (-not $SkipBuild) {
-        Step "[3/5] 构建前端 npm ci && npm run build"
+        Step "[4/6] 构建前端 npm ci && npm run build"
         Push-Location (Join-Path $root "frontend")
         try {
             & npm ci
@@ -94,7 +105,7 @@ if ($SkipPackage) {
             if ($LASTEXITCODE -ne 0) { throw "前端构建失败" }
         } finally { Pop-Location }
     } else {
-        Step "[3/5] 跳过前端构建，复用现有 frontend/dist"
+        Step "[4/6] 跳过前端构建，复用现有 frontend/dist"
     }
     if (-not (Test-Path (Join-Path $root "frontend\dist\index.html"))) { throw "frontend\dist\index.html 不存在，先构建前端" }
 
@@ -120,7 +131,7 @@ foreach ($lic in @('LICENSE', 'LICENSE.zh.txt')) {
     else { throw "缺少 $lic：分发副本必须附带许可与版权声明，不能出货" }
 }
 # ---------- 4. 压 zip + 生成 latest.json ----------
-Step "[4/5] 压缩桌面版 -> release\DocFlow-Desktop-$tag.zip"
+Step "[5/6] 压缩桌面版 -> release\DocFlow-Desktop-$tag.zip"
 if (-not (Test-Path $relDir)) { New-Item -ItemType Directory -Force -Path $relDir | Out-Null }
 $zipName = "DocFlow-Desktop-$tag.zip"
 $zip = Join-Path $relDir $zipName
@@ -153,10 +164,10 @@ $latestJson = $latest | ConvertTo-Json
 [IO.File]::WriteAllText((Join-Path $relDir "latest.json"), $latestJson, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host ("    {0}  |  {1} MB  |  sha256 {2}" -f $zipName, [math]::Round($size/1MB,1), $sha.Substring(0,12)) -ForegroundColor Green
 
-if ($DryRun) { Step "[5/5] DryRun：已产出 zip，未发布 GitHub"; return }
+if ($DryRun) { Step "[6/6] DryRun：已产出 zip，未发布 GitHub"; return }
 
 # ---------- 5. 发布到 GitHub Releases ----------
-Step "[5/5] 发布到 GitHub Releases"
+Step "[6/6] 发布到 GitHub Releases"
 if (-not $Repo) {
     $url = (& git -C $root remote get-url origin 2>$null)
     if ($url) {

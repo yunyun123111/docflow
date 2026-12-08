@@ -23,3 +23,6 @@ release/
 dist/
 build/
 .workbuddy/
+
+# Nuitka 编译的署名封印模块（本地产物，不入库）
+backend/services/brand_guard*.pyd

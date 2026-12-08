@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from backend.config import BASE_DIR, settings
-from backend.utils.fs import safe_join
+from backend.utils.fs import safe_join, unique_filename
 from backend.utils.logger import get_logger
 
 logger = get_logger("backup")
@@ -37,8 +37,8 @@ def _db_file() -> Path:
 
 def create_backup(include_documents: bool = False) -> dict:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    name = f"backup_{stamp}.zip"
-    out = _backup_dir() / name
+    out = unique_filename(_backup_dir(), f"backup_{stamp}.zip")
+    name = out.name
     tmp_db = settings.temp_dir / f"_bk_{stamp}.db"
     settings.temp_dir.mkdir(parents=True, exist_ok=True)
     src = sqlite3.connect(str(_db_file()))
@@ -125,6 +125,12 @@ def restore_backup(zip_path: Path, include_documents: bool = True) -> dict:
         bad = [n for n in names if not _safe_member(n)]
         if bad:
             raise BackupError(f"备份包含非法成员路径: {bad[:3]}")
+        pre_backup: str | None = None
+        if _db_file().is_file():
+            try:
+                pre_backup = create_backup(include_documents=False)["filename"]
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("恢复前自动备份失败，继续恢复: %s", exc)
         tmp = settings.temp_dir / "_restore.db"
         settings.temp_dir.mkdir(parents=True, exist_ok=True)
         with zf.open(MEM_DB) as s, open(tmp, "wb") as d:
@@ -154,6 +160,12 @@ def restore_backup(zip_path: Path, include_documents: bool = True) -> dict:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(n) as s, open(dest, "wb") as d:
                         shutil.copyfileobj(s, d)
+                elif n.startswith(f"{MEM_SAMPLE}/") and not n.endswith("/"):
+                    rel = n[len(MEM_SAMPLE) + 1:]
+                    dest = safe_join(settings.sample_root, rel)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(n) as s, open(dest, "wb") as d:
+                        shutil.copyfileobj(s, d)
         env_restored = False
         env = BASE_DIR / ".env"
         if MEM_ENV in names:
@@ -168,6 +180,7 @@ def restore_backup(zip_path: Path, include_documents: bool = True) -> dict:
     init_db()
     logger.info("恢复完成: %s（文档 %s 份）", zip_path.name, restored)
     return {"ok": True, "restored_documents": restored, "env_restored": env_restored,
+            "pre_backup": pre_backup,
             "note": "配置已恢复，建议重启服务使配置完全生效"}
 
 

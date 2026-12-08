@@ -19,7 +19,7 @@ RES_DIR = Path(str(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent.
 # BASE_DIR：可写数据根。打包后落在 %LOCALAPPDATA%\DocFlow，换 exe 不丢数据、不需要管理员权限
 _HOME = RES_DIR if not IS_FROZEN else Path(os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA') or str(Path.home())) / 'DocFlow'
 BASE_DIR = Path(os.environ.get('DOCFLOW_HOME') or str(_HOME))
-VERSION = '2.4.1'
+VERSION = '2.5.0'
 
 
 class Settings(BaseSettings):
@@ -49,12 +49,19 @@ class Settings(BaseSettings):
     # 归档结构与重命名
     ARCHIVE_TEMPLATE: str = "{category}/{year}/{month}"           # 逐段渲染：空段自动跳过，未知占位符按空处理
     RENAME_TEMPLATE: str = "{date}_{contract_no}_{title}"         # 分隔符直接写字面量；设置页改了立刻生效
+    # 命名格式学习：手工改一次文件名就反推出格式；覆盖率太低的临时起意名字不学
+    NAMING_LEARN_ENABLED: bool = True
+    NAMING_LEARN_MIN_COVERAGE: float = 0.4
     ALLOW_OVERWRITE: bool = False
     RECYCLE_RETENTION_DAYS: int = 30                              # 0 = 永不自动清理
 
     # 置信度
     AUTO_ARCHIVE_THRESHOLD: float = 0.85
     REVIEW_THRESHOLD: float = 0.60
+    # 自动学习：版式指纹命中阈值（越低越激进）与识别模板的置信度
+    SAMPLE_MATCH_THRESHOLD: float = 0.68
+    SAMPLE_AUTO_CONFIDENCE: float = 0.88   # 版式命中且类型被采纳时给的置信度
+    TEMPLATE_CONFIDENCE: float = 0.90
     W_RULE: float = 0.40
     W_FIELD: float = 0.20
     W_KEYWORD: float = 0.15
@@ -147,9 +154,13 @@ class Settings(BaseSettings):
 
     def update(self, **kwargs) -> None:
         """更新内存配置并持久化到 .env（仅写入显式传入的键，保留注释）。"""
-        data = {k.upper(): v for k, v in kwargs.items() if v is not None and hasattr(self, k.upper())}
-        if not data:
+        raw = {k.upper(): v for k, v in kwargs.items() if v is not None and hasattr(self, k.upper())}
+        if not raw:
             return
+        data = {
+            k: (v.replace("\r", " ").replace("\n", " ") if isinstance(v, str) else v)
+            for k, v in raw.items()
+        }
         for k, v in data.items():
             object.__setattr__(self, k, v)
         self.ensure_dirs()

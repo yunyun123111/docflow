@@ -506,3 +506,28 @@ def test_company_selfcheck_points_at_the_fix(db, monkeypatch):
     monkeypatch.setattr(settings, "OUR_COMPANY", "华山云创供应链科技有限公司")
     ok = _check_company()
     assert ok["level"] == "ok" and ok["message"] == "华山云创供应链科技有限公司", ok
+
+
+def test_list_bundles_filters_and_pagination(client, db):
+    """list_bundles 支持 open/settled/missing/complete 过滤且 total 与分页准确。"""
+    _sale(db, "L1", "XS-2026-8001")
+    _invoice(db, "L1", "XS-2026-8001")
+    _settle(db, "L1", "XS-2026-8001")
+    _pickup(db, "L1", "XS-2026-8001")  # complete
+
+    _sale(db, "L2", "XS-2026-8002")    # missing
+    b2 = db.query(Bundle).filter(Bundle.contract_key == "XS20268002").first()
+    b2.status = "settled"
+    db.commit()
+
+    _sale(db, "L3", "XS-2026-8003")    # missing + open
+
+    settled = client.get("/api/bundles", params={"state": "settled"}).json()
+    assert settled["total"] == 1 and len(settled["items"]) == 1
+    assert settled["items"][0]["id"] == b2.id
+
+    missing = client.get("/api/bundles", params={"state": "missing", "limit": 1, "offset": 1}).json()
+    assert missing["total"] == 2 and len(missing["items"]) == 1
+
+    complete = client.get("/api/bundles", params={"state": "complete"}).json()
+    assert complete["total"] == 1 and complete["items"][0]["complete"] is True

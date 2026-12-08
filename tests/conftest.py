@@ -6,6 +6,8 @@ import shutil
 import tempfile
 
 _tmp = tempfile.mkdtemp(prefix="docflow_test_")
+os.environ["DOCFLOW_HOME"] = _tmp
+os.environ["OUR_COMPANY"] = ""
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp}/app.db"
 os.environ["DOCUMENT_ROOT"] = f"{_tmp}/archive"
 os.environ["INBOX_ROOT"] = f"{_tmp}/inbox"
@@ -80,14 +82,14 @@ def _clean_docs(db, initialized_db):
 
     Base.metadata.create_all(bind=engine)
     from backend.models import (
-        Bundle, BundleItem, DocRequirement, Document, DocumentField, DocumentSample,
-        DocumentText, Ledger, LedgerRow, LearnCorrection, OperationLog, ProcessingJob,
-        RecycleItem, ReconDiff, ReconRun,
+        Bundle, BundleItem, Company, DocRequirement, Document, DocumentField, DocumentSample,
+        DocumentText, Ledger, LedgerRow, LearnCorrection, NamingPattern, OperationLog,
+        ProcessingJob, RecycleItem, ReconDiff, ReconRun, RecognitionTemplate,
     )
 
-    for m in (BundleItem, Bundle, ReconDiff, ReconRun, DocumentField, DocumentText, Document,
+    for m in (BundleItem, Bundle, Company, ReconDiff, ReconRun, DocumentField, DocumentText, Document,
               OperationLog, ProcessingJob, RecycleItem, LedgerRow, Ledger, LearnCorrection,
-              DocumentSample, DocRequirement):
+              DocumentSample, RecognitionTemplate, NamingPattern, DocRequirement):
         db.query(m).delete()
     db.commit()
     # 必备清单是用例的输入，改过就要还原：删掉后由 seed_missing 幂等补回默认值

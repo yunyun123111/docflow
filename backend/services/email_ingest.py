@@ -20,6 +20,7 @@ logger = get_logger("email")
 
 _thread: threading.Thread | None = None
 _stop = threading.Event()
+_active_cfg: tuple | None = None
 _status: dict = {"running": False, "last_poll": None, "last_new": 0, "error": ""}
 
 
@@ -91,11 +92,21 @@ def _extract_attachments(msg, hint: str, saved: list[Path], hints: dict[str, str
         payload = part.get_payload(decode=True) or b""
         if not payload:
             continue
+        if len(payload) > settings.MAX_UPLOAD_MB * 1024 * 1024:
+            logger.warning("跳过超大邮件附件 (%s bytes): %s", len(payload), fname)
+            continue
         target = unique_filename(settings.inbox_root, safe_filename(Path(fname).stem, Path(fname).suffix))
         target.write_bytes(payload)
         saved.append(target)
         if hint:
             hints[str(target)] = hint
+
+
+def _is_seen(key: str) -> bool:
+    global _seen_cache
+    if _seen_cache is None:
+        _seen_cache = _load_seen()
+    return key in _seen_cache
 
 
 def poll_once() -> list[Path]:
@@ -110,11 +121,13 @@ def poll_once() -> list[Path]:
     try:
         m = _connect()
         try:
-            typ, data = m.search(None, "UNSEEN")
-            ids = data[0].split() if typ == "OK" else []
-            for msg_id in ids:
-                key = f"{settings.EMAIL_USER}:{msg_id.decode()}"
-                typ, msgdata = m.fetch(msg_id, "(RFC822 BODY.PEEK[])")
+            typ, data = m.uid("search", None, "UNSEEN")
+            ids = data[0].split() if typ == "OK" and data and data[0] else []
+            for uid in ids:
+                key = f"{settings.EMAIL_USER}:{uid.decode()}"
+                if _is_seen(key):
+                    continue
+                typ, msgdata = m.uid("fetch", uid, "(BODY.PEEK[])")
                 if typ != "OK" or not msgdata or not isinstance(msgdata[0], tuple):
                     continue
                 msg = email.message_from_bytes(msgdata[0][1])
@@ -126,8 +139,12 @@ def poll_once() -> list[Path]:
                 hint = _category_hint(subject)
                 before = len(saved)
                 _extract_attachments(msg, hint, saved, hints)
-                if len(saved) == before:
-                    _mark_seen(key)
+                _mark_seen(key)
+                if len(saved) > before:
+                    try:
+                        m.uid("store", uid, "+FLAGS", "\\Seen")
+                    except Exception:  # noqa: BLE001
+                        pass
         finally:
             try:
                 m.logout()
@@ -161,14 +178,20 @@ def _loop(stop: threading.Event) -> None:
     while not stop.is_set():
         poll_once()
         stop.wait(max(30, settings.EMAIL_POLL_INTERVAL))
-    _status["running"] = False
+    if stop is _stop:
+        _status["running"] = False
 
 
 def start() -> bool:
-    global _thread, _stop
+    global _thread, _stop, _active_cfg
+    cfg = (settings.EMAIL_IMAP_HOST, settings.EMAIL_IMAP_PORT, settings.EMAIL_SSL,
+           settings.EMAIL_USER, settings.EMAIL_POLL_INTERVAL)
     if _thread and _thread.is_alive():
-        return True
+        if _active_cfg == cfg:
+            return True
+        stop()
     _stop = threading.Event()
+    _active_cfg = cfg
     _thread = threading.Thread(target=_loop, args=(_stop,), name="email-ingest", daemon=True)
     _status["running"] = True
     _thread.start()
@@ -176,7 +199,11 @@ def start() -> bool:
 
 
 def stop() -> None:
+    global _active_cfg
     _stop.set()
+    if _thread and _thread.is_alive():
+        _thread.join(timeout=2)
+    _active_cfg = None
 
 
 def sync_from_settings() -> bool:

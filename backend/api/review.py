@@ -9,10 +9,12 @@ from sqlalchemy.orm import Session
 from backend.database import get_db
 from backend.config import settings
 from backend.models import (
-    Category, Document, DocumentSample, RenameTemplate, STATUS_NEED_REVIEW, STATUS_PENDING,
+    Category, Document, DocumentSample, RecognitionTemplate, RenameTemplate,
+    STATUS_NEED_REVIEW, STATUS_PENDING,
 )
 from backend.schemas import BatchApproveRequest, ClusterConfirmRequest, ReviewApproveRequest
-from backend.services.naming import render_name, render_path, template_for
+from backend.services import memory, naming, naming_memory
+from backend.services.naming import render_name, render_path
 from backend.services.pipeline import pipeline
 from backend.utils.fs import safe_filename
 from backend.utils.logger import get_logger
@@ -62,7 +64,9 @@ def clusters(db: Session = Depends(get_db)):
 @router.get("/samples", summary="样例库")
 def list_samples(db: Session = Depends(get_db)):
     return [{"id": x.id, "name": x.name, "document_type": x.document_type,
-             "category_id": x.category_id,
+             "category_id": x.category_id, "enabled": bool(x.enabled),
+             "usage_count": x.usage_count or 0,
+             "learned": bool(memory.sample_fingerprint(x)),
              "created_at": x.created_at.isoformat(timespec="seconds")}
             for x in db.query(DocumentSample).order_by(DocumentSample.id.desc()).all()]
 
@@ -109,48 +113,45 @@ def _approve_one(db: Session, doc: Document, category_id: int | None, doc_type: 
     category_path = cat.path if cat else ""
     fields_map = {f.name: (f.value, f.confidence) for f in doc.fields}
     ext = Path(doc.current_path or doc.original_path).suffix
+    original = Path(doc.original_filename).stem
     if base_name:
         new_name = safe_filename(base_name, ext)
     elif rename_template_id:
         tpl = db.get(RenameTemplate, rename_template_id)
         pattern = tpl.pattern if tpl else settings.RENAME_TEMPLATE
-        new_name = render_name(pattern, fields_map, ext, doc.document_type, category_path)
+        new_name = render_name(pattern, fields_map, ext, doc.document_type, category_path,
+                               original=original)
     else:
-        tpl = template_for(db, doc.document_type)
-        new_name = render_name(tpl.pattern, fields_map, ext, doc.document_type, category_path,
-                               original=Path(doc.original_filename).stem)
+        choice = naming.resolve_choice(db, doc.document_type)
+        new_name = render_name(choice.pattern, fields_map, ext, doc.document_type, category_path,
+                               original=original)
+        naming.record_usage(db, choice)
     segments = render_path(settings.ARCHIVE_TEMPLATE, fields_map, doc.document_type, category_path)
     pipeline.apply_archive(db, doc, segments, new_name)
+    learning: dict = {}
     if save_sample:
         _save_sample(db, doc)
+    if base_name:
+        # 手填的名字是一次命名习惯标注，和文档库里的改名一样要学
+        naming_memory.learn(db, doc, new_name, category_path=category_path)
+    # 确认归档本身就是「这个类型该怎么归」的标注：无条件学成识别模板
+    tpl = memory.learn_template(db, doc, category_id=doc.suggested_category_id)
+    if tpl is not None:
+        learning = {
+            "template_id": tpl.id, "document_type": tpl.document_type,
+            "require_fields": memory.loads(tpl.require_fields, []),
+            "category_path": memory.category_path(db, tpl.category_id),
+        }
     logger.info("审核确认 #%s → %s", doc.id, doc.current_path)
-    return {"id": doc.id, "path": doc.current_path}
+    return {"id": doc.id, "path": doc.current_path, "learning": learning}
 
 
 def _save_sample(db: Session, doc: Document) -> None:
-    from backend.models import DocumentText
-    from backend.services.fingerprint import fingerprint as make_fp
-
-    text_row = db.get(DocumentText, doc.id)
-    norm = make_fp(text_row.text if text_row else "")
-    if db.query(DocumentSample).filter(DocumentSample.text_norm == norm,
-                                       DocumentSample.document_type == doc.document_type).first():
-        return
-    sample_dir = db_sample_dir()
-    src = Path(doc.current_path)
-    target = sample_dir / f"sample_{doc.id}_{src.name}"
-    if src.is_file() and not target.exists():
-        import shutil
-
-        shutil.copy2(str(src), str(target))
-    db.add(DocumentSample(name=src.name, path=str(target), document_type=doc.document_type,
-                          category_id=doc.suggested_category_id, text_norm=norm))
-    db.commit()
+    """存为格式样本：精确指纹之外再学一份版式指纹（同版式不同内容也能命中）。"""
+    memory.learn_from_document(db, doc, note="审核确认时存为样例")
 
 
 def db_sample_dir() -> Path:
-    from backend.config import settings
-
     settings.sample_root.mkdir(parents=True, exist_ok=True)
     return settings.sample_root
 

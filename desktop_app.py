@@ -301,6 +301,34 @@ class Bridge:
             self.log(f"定位文件失败：{e}")
             return {"ok": False, "error": str(e)[:160]}
 
+    def open_document(self, doc_id: int) -> dict:
+        """使用系统默认程序打开原件（只接受数据库文档 id，路径经守卫校验）。"""
+        try:
+            from backend.database import SessionLocal
+            from backend.models import Document
+            from backend.services.preview import PreviewError, resolve_path
+
+            with SessionLocal() as db:
+                doc = db.get(Document, int(doc_id))
+                if not doc:
+                    return {"ok": False, "error": "文档不存在"}
+                try:
+                    real = resolve_path(doc.current_path or doc.original_path, db)
+                except PreviewError as e:
+                    return {"ok": False, "error": str(e)[:160]}
+            if os.name == "nt":
+                os.startfile(str(real))  # type: ignore[attr-defined]
+            else:
+                import subprocess
+                import sys as _sys
+
+                opener = "open" if _sys.platform == "darwin" else "xdg-open"
+                subprocess.Popen([opener, str(real)])
+            return {"ok": True, "path": str(real)}
+        except Exception as e:  # noqa: BLE001
+            self.log(f"打开原件失败：{e}")
+            return {"ok": False, "error": str(e)[:160]}
+
     def open_external(self, url: str) -> dict:
         try:
             if str(url).startswith(("http://", "https://", "file://")):
@@ -351,6 +379,24 @@ def ensure_lan_password(lan: bool, log: Log) -> None:
     log("请在登录框输入该密码；可在「设置 → 安全与网络」修改")
 
 
+def _brand_block_dialog(msg: dict) -> None:
+    """桌面版没有控制台：署名校验失败时用系统弹窗说明，而不是静默闪退。"""
+    lines = [msg.get("title", ""), "", msg.get("message", "")]
+    for item in msg.get("official_lines") or []:
+        lines += ["", f"{item['label']}：{item['url']}"]
+    lines += ["", msg.get("hint", ""), "", f"（{msg.get('detail', '')}）"]
+    text = "\n".join(x for x in lines if x is not None)
+    MB_OK, MB_ICONERROR = 0x0, 0x10
+    try:
+        ctypes.windll.user32.MessageBoxW(None, text, "DocFlow · 版权署名校验",
+                                         MB_OK | MB_ICONERROR | 0x40000)  # MB_TOPMOST
+    except Exception:
+        try:
+            print(text)
+        except Exception:
+            pass
+
+
 def main(argv: list[str]) -> int:
     host, port, lan, no_window = resolve_startup(argv)
     from backend.config import BASE_DIR
@@ -358,6 +404,21 @@ def main(argv: list[str]) -> int:
     log = Log(BASE_DIR / "logs" / "desktop.log")
     log("=" * 52)
     log(f"DocFlow 桌面版启动（frozen={IS_FROZEN}）数据目录 {BASE_DIR}")
+
+    # 署名封印自检：改名换皮的副本直接拒绝启动并弹窗指路官方免费渠道。
+    # 放在拿单实例锁之前，避免坏包把锁文件留成脏状态。
+    from backend.services import brand_guard
+
+    brand_guard.enforce()
+    is_blocked, reason = brand_guard.blocked()
+    if is_blocked:
+        msg = brand_guard.block_message()
+        log(f"署名封印校验失败，拒绝启动：{reason}")
+        _brand_block_dialog(msg)
+        return 3
+    rep = brand_guard.report()
+    if rep.get("stale"):
+        log(f"版本时效提示：{rep['notice']}")
 
     lock = InstanceLock(BASE_DIR / ".desktop.lock", log)
     if existing := lock.existing():
@@ -528,7 +589,7 @@ def run_window(url: str, log: Log, server: Server) -> int:
             WINDOW_TITLE, url, width=1440, height=900, min_size=(1000, 700), text_select=True,
         )
         window.expose(bridge.info, bridge.pick_directory, bridge.reveal_document,
-                      bridge.open_external, bridge.quit)
+                      bridge.open_document, bridge.open_external, bridge.quit)
         window.events.loaded += _on_loaded
         _write_window_state(log, pending=True, blocked=False, reason="窗口启动中")
         log("正在打开原生窗口（WebView2）…")

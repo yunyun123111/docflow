@@ -7,10 +7,10 @@ import SelfCheckPanel from './components/SelfCheckPanel.vue'
 import SideMenu from './components/SideMenu.vue'
 import BrandLogo from './components/BrandLogo.vue'
 import { useResponsive } from './composables/useResponsive'
+import { BRAND_FOOT, LOGIN_FREE_LINE, OFFICIAL_REPO } from './brand'
 
-// 侧栏与登录框的署名写死为静态文本，不走 /api/system/brand：
+// 侧栏与登录框的署名来自 src/brand.ts（前端唯一真源）：
 // 一是密码模式下接口要先登录，二是后端不可达时署名也必须照常显示。
-const BRAND_FOOT = '© 2026 yunyun123111 · 非商业使用'
 
 const router = useRouter()
 const route = useRoute()
@@ -260,6 +260,9 @@ onBeforeUnmount(() => {
         <el-input v-model="password" type="password" placeholder="访问密码" show-password @keyup.enter="doLogin" />
         <div v-if="loginError" class="err">{{ loginError }}</div>
         <p class="login-foot">{{ BRAND_FOOT }}</p>
+        <p class="login-foot login-free">{{ LOGIN_FREE_LINE }}
+          <a :href="OFFICIAL_REPO" target="_blank" rel="noreferrer">官方仓库</a>
+        </p>
         <template #footer><el-button type="primary" @click="doLogin">进入</el-button></template>
       </el-dialog>
     </div>
@@ -345,6 +348,8 @@ html.dark .help-btn { background: #eef7e6; color: #12281a; }
 .op { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 .err { color: var(--el-color-danger); margin-top: 8px; font-size: 13px; }
 .login-foot { margin: 12px 0 0; font-size: 11.5px; color: var(--df-muted); text-align: center; }
+.login-free { margin-top: 5px; letter-spacing: .2px; }
+.login-free a { color: var(--df-green-deep, #0E7490); font-weight: 600; text-decoration: none; }
 
 .main { background: transparent; padding: 4px 26px 26px; overflow: auto; }
 .nav-drawer .el-drawer__body { padding: 0; background: var(--df-surface); height: 100%; }

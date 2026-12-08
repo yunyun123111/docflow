@@ -116,3 +116,85 @@ def test_password_login_rate_limit(client):
             assert r.status_code == 401
     finally:
         settings.ACCESS_PASSWORD = ""
+
+
+def test_restore_existing_creates_pre_backup_and_restores(client, db):
+    from backend.models import Category
+
+    r0 = client.post("/api/backup/create", json={"include_documents": False})
+    assert r0.status_code == 200, r0.text
+    bk_name = r0.json()["filename"]
+
+    cat = Category(name="临时分类-恢复前", path="临时分类-恢复前")
+    db.add(cat)
+    db.commit()
+    cid = cat.id
+
+    r1 = client.post(f"/api/backup/restore/{bk_name}")
+    assert r1.status_code == 200, r1.text
+    body = r1.json()
+    assert body["ok"] is True
+    assert body.get("pre_backup")
+    db.expire_all()
+    assert db.get(Category, cid) is None
+
+
+def test_document_file_rejects_outside_managed_roots(client, db, tmp_base):
+    from pathlib import Path
+    from backend.models import Document
+
+    evil = Path(tmp_base) / "outside_dl.pdf"
+    evil.write_bytes(b"%PDF-1.4 fake")
+    d = Document(original_filename="outside_dl.pdf", current_filename="outside_dl.pdf",
+                 original_path=str(evil), current_path=str(evil), file_type="pdf",
+                 file_size=evil.stat().st_size, status="archived")
+    db.add(d)
+    db.commit()
+    r = client.get(f"/api/documents/{d.id}/file")
+    assert r.status_code == 404
+
+
+def test_export_zip_chinese_filename(client, db):
+    from backend.models import Document
+
+    p = settings.document_root / "中文导出样例.txt"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("hello", encoding="utf-8")
+    d = Document(original_filename=p.name, current_filename=p.name,
+                 original_path=str(p), current_path=str(p), file_type="txt",
+                 file_size=p.stat().st_size, status="archived")
+    db.add(d)
+    db.commit()
+
+    r = client.post("/api/documents/export-zip", json={"ids": [d.id], "zip_name": "导出文档"})
+    assert r.status_code == 200, r.text
+    assert "filename*=UTF-8''" in r.headers.get("content-disposition", "")
+
+
+def test_password_change_revokes_old_sessions(client, tmp_path, monkeypatch):
+    from backend import config, security
+
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(settings, "ACCESS_PASSWORD", "pw-1")
+    tk = security.issue_token()
+    assert security.check_session(tk) is True
+
+    try:
+        r = client.put("/api/settings", json={"access_password": "pw-2"},
+                       headers={"Authorization": f"Bearer {tk}"})
+        assert r.status_code == 200, r.text
+        assert security.check_session(tk) is False
+    finally:
+        security.revoke_all()
+
+
+def test_settings_update_sanitizes_env_newlines(tmp_path, monkeypatch):
+    from backend import config
+
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(settings, "OUR_COMPANY", settings.OUR_COMPANY)
+    settings.update(OUR_COMPANY="测试公司\nHOST=0.0.0.0")
+    assert "\n" not in settings.OUR_COMPANY
+    env_file = tmp_path / ".env"
+    assert env_file.is_file()
+    assert "\nHOST=0.0.0.0" not in env_file.read_text(encoding="utf-8")

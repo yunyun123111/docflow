@@ -70,6 +70,29 @@ class RenameTemplate(Base):
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
+class NamingPattern(Base):
+    """命名格式：从「用户已经改好的文件名」里反推出来的命名习惯。
+
+    同一类型几十份文件、内容各不相同，但命名格式是固定的。手工改一次名字，
+    系统就把这份名字反推成占位符模板存在这里；下次同类型直接照这个格式命名。
+    票数（support）来自贡献过同一格式的不同文档数，重复回填不会把票数刷高。
+    """
+    __tablename__ = "naming_patterns"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    document_type: Mapped[str] = mapped_column(String(200), default="")     # 空=全类型通用
+    pattern: Mapped[str] = mapped_column(String(300), default="")
+    support: Mapped[int] = mapped_column(Integer, default=1)
+    usage_count: Mapped[int] = mapped_column(Integer, default=0)
+    source: Mapped[str] = mapped_column(String(12), default="rename")       # rename|backfill|manual
+    evidence: Mapped[str] = mapped_column(Text, default="[]")               # 反推依据的文件名
+    doc_ids: Mapped[str] = mapped_column(Text, default="[]")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    note: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+    __table_args__ = (Index("uq_naming_patterns_scope", "document_type", "pattern", unique=True),)
+
+
 class FilenameRule(Base):
     """文件名清洗规则：入库/重命名前对原名做 regex 替换。"""
     __tablename__ = "filename_rules"
@@ -147,6 +170,13 @@ def unspace_cjk(text: str) -> str:
     return re.sub(r"(?<=[\u4e00-\u9fff]) (?=\S)|(?<=\S) (?=[\u4e00-\u9fff])", "", text or "")
 
 
+def normalize_company_name(name: str) -> str:
+    """公司名归一化：去空白与全半角括号，用于别名映射与视图关联。"""
+    import re
+
+    return re.sub(r"[\s（）()]+", "", (name or "").strip())
+
+
 class ProcessingJob(Base):
     __tablename__ = "processing_jobs"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -179,7 +209,13 @@ class OperationLog(Base):
 
 
 class DocumentSample(Base):
-    """人工样例：审核纠正时“存为样例”，分类器按文本指纹匹配（零 token）。"""
+    """格式样本：审核确认时“存为样例”，或在学习页主动上传一份清晰典型的文档。
+
+    一行里存两层记忆，命中口径不同：
+    - text_norm：精确指纹，同模板同内容，命中即最强证据；
+    - labels/grams/anchors：版式指纹，同版式但内容不同的文件按覆盖率打分，
+      过阈值即视为同一类单据（名字再乱也能自动归档，纯本地零 token）。
+    """
     __tablename__ = "document_samples"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(255))
@@ -187,7 +223,32 @@ class DocumentSample(Base):
     document_type: Mapped[str] = mapped_column(String(200), default="")
     category_id: Mapped[int | None] = mapped_column(ForeignKey("categories.id", ondelete="SET NULL"))
     text_norm: Mapped[str] = mapped_column(Text, default="")
+    labels: Mapped[str] = mapped_column(Text, default="{}")      # 业务标签词 -> 词频
+    grams: Mapped[str] = mapped_column(Text, default="{}")       # 相邻中文 2-gram -> 词频
+    anchors: Mapped[str] = mapped_column(Text, default="[]")     # 样本可提取到的字段名
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    usage_count: Mapped[int] = mapped_column(Integer, default=0)
+    note: Mapped[str] = mapped_column(String(500), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class RecognitionTemplate(Base):
+    """已学习的识别模板：人工确认归档后自动积累的“字段记忆”。
+
+    记住 文档类型 → 归档分类 + 关键字段清单。下次再遇到同类型且关键字段齐全的文件，
+    照这条模板直接自动归档，不再进人工审核、也不再耗 AI。
+    """
+    __tablename__ = "recognition_templates"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    document_type: Mapped[str] = mapped_column(String(200), default="")
+    category_id: Mapped[int | None] = mapped_column(ForeignKey("categories.id", ondelete="SET NULL"))
+    require_fields: Mapped[str] = mapped_column(Text, default="[]")
+    usage_count: Mapped[int] = mapped_column(Integer, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    note: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+    __table_args__ = (Index("uq_recognition_templates_document_type", "document_type", unique=True),)
 
 
 class LearnCorrection(Base):
@@ -328,3 +389,16 @@ class DocRequirement(Base):
     amount_check: Mapped[bool] = mapped_column(Boolean, default=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     __table_args__ = (UniqueConstraint("contract_role", "required_role"),)
+
+
+class Company(Base):
+    """往来单位与简称映射表：用于本地实体消歧与智能查账汇总。"""
+    __tablename__ = "companies"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    standard_name: Mapped[str] = mapped_column(String(200), unique=True)
+    normalized_name: Mapped[str] = mapped_column(String(200), default="", index=True)
+    aliases: Mapped[str] = mapped_column(Text, default="")                 # 逗号分隔简称/曾用名
+    role: Mapped[str] = mapped_column(String(24), default="双边")          # 上游供应商 | 下游客户 | 双边
+    source: Mapped[str] = mapped_column(String(16), default="auto")        # auto | manual
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)

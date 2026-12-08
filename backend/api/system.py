@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from backend.config import runtime_info, settings
 from backend.database import get_db
-from backend.services import brand, email_ingest, selfcheck, watcher
+from backend.services import brand, brand_guard, email_ingest, selfcheck, watcher
 from backend.services.pipeline import pipeline
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -53,6 +53,16 @@ def brand_info():
     只返回授权相关的公开信息，不含配置密钥、路径与任何文档数据。
     """
     return brand.brand_info()
+
+
+@router.get("/integrity")
+def integrity():
+    """授权自校验报告：署名封印是否完好、随包文件署名是否一致、版本是否过时。
+
+    这些检查只在授权层面动，不读任何文档内容与密钥；被改名换皮后本接口是唯一放行入口。
+    """
+    rep = brand_guard.report()
+    return {**rep, "block_message": brand_guard.block_message() if rep["blocked"] else {}}
 
 
 @router.get("/license")

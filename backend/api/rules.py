@@ -154,8 +154,9 @@ def simulate(req: SimulateRequest, db: Session = Depends(get_db)):
 
     ex = extract(req.filename, req.text)
     cls = classify(db, req.filename, req.text, ex.values)
+    merged_fields = {**ex.values, **{k: v for k, v in cls.ai_fields.items() if k not in ex.values}}
     return {"rule_hits": hits,
-            "extracted": {k: [v[0], v[1]] for k, v in ex.values.items()},
+            "extracted": {k: [v[0], v[1]] for k, v in merged_fields.items()},
             "result": {"document_type": cls.document_type, "category_id": cls.category_id,
                        "category_path": cls.category_path, "confidence": cls.confidence,
                        "detail": cls.detail, "ai_used": cls.ai_used, "sample_used": cls.sample_used},

@@ -127,3 +127,45 @@ def test_chat_keeps_thinking_when_flag_off(monkeypatch):
     ai._chat("hi")
     assert "thinking" not in seen["payload"]
     assert "enable_thinking" not in seen["payload"]
+
+
+def test_pipeline_persists_ai_fields_without_overwriting_rules(db, monkeypatch):
+    """AI 兜底提取出的合同编号/金额/对方单位必须写入 DocumentField，但不得覆盖规则或手工字段。"""
+    from backend.models import DocumentField
+    from backend.services.pipeline import pipeline
+
+    p = settings.inbox_root / "模糊扫描件.txt"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    # 不含显式规则关键词和标准合同编号正则，触发 AI 兜底
+    p.write_text("附送贵司本季度业务单据，日期：2026-06-18，请查收确认。", encoding="utf-8")
+
+    monkeypatch.setattr(ai, "ai_enabled", lambda: True)
+    monkeypatch.setattr(settings, "OUR_COMPANY", "华山云创科技有限公司")
+    monkeypatch.setattr(
+        ai,
+        "classify",
+        lambda text, filename: {
+            "document_type": "结算单",
+            "category": "结算单",
+            "confidence": 0.9,
+            "fields": {
+                "公司名称": "北方钢铁贸易有限公司",  # 非本公司，会被 _merge_ai_fields 拦截
+                "对方单位": "北方钢铁贸易有限公司",
+                "合同编号": "AI-HT-2026-009",
+                "日期": "2099-01-01",               # 规则已提取 2026-06-18，不得被 AI 覆盖
+                "金额": "88800.00",
+            },
+        },
+    )
+
+    doc = pipeline.process_file(db, p)
+    assert doc is not None
+    rows = {
+        f.name: (f.value, f.source)
+        for f in db.query(DocumentField).filter(DocumentField.document_id == doc.id).all()
+    }
+    assert rows["日期"] == ("2026-06-18", "rule")
+    assert rows["合同编号"] == ("AI-HT-2026-009", "ai")
+    assert rows["金额"] == ("88800.00", "ai")
+    assert rows["对方单位"] == ("北方钢铁贸易有限公司", "ai")
+    assert "公司名称" not in rows

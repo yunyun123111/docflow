@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 
 from sqlalchemy.orm import Session
 
@@ -66,15 +67,23 @@ def evidence_text(text: str) -> str:
     return _CONTRACT_REF_RE.sub("", text or "")
 
 
+@lru_cache(maxsize=512)
+def _compile_regex(pattern: str) -> re.Pattern | None:
+    try:
+        return re.compile(pattern, re.I)
+    except re.error:
+        return None
+
+
 def _hit_at(match_type: str, pattern: str, text: str) -> int | None:
     """pattern 在 text 中首次命中的位置；未命中返回 None。"""
     if not text or not pattern:
         return None
     if match_type == "regex":
-        try:
-            m = re.search(pattern, text, re.I)
-        except re.error:
+        rx = _compile_regex(pattern)
+        if rx is None:
             return None
+        m = rx.search(text)
         return m.start() if m else None
     idx = text.lower().find(pattern.lower())
     return idx if idx >= 0 else None

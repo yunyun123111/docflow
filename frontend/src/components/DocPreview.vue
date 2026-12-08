@@ -145,7 +145,8 @@ async function loadFallbackPage() {
   if (!meta.value) return
   const base = (stage.value?.clientWidth || 900) * (zoom.value === 'fit' ? 1.4 : (zoom.value as number) * 1.4)
   const width = Math.max(500, Math.min(2200, Math.round(base)))
-  fallbackUrl.value = await mediaUrl(`${meta.value.page_url}${page.value}?width=${width}`)
+  const pageIdx = Math.max(0, page.value - 1)
+  fallbackUrl.value = await mediaUrl(`${meta.value.page_url}${pageIdx}?width=${width}`)
 }
 
 async function renderPdf() {
@@ -269,8 +270,10 @@ async function reveal() {
   if (ok) ElMessage.success('已在资源管理器中定位')
 }
 
-function openNewTab() {
-  if (meta.value) window.open(meta.value.file_url, '_blank')
+async function openNewTab() {
+  if (!meta.value) return
+  const href = await mediaUrl(meta.value.file_url)
+  window.open(href, '_blank')
 }
 
 const segments = computed(() => {

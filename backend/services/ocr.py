@@ -6,13 +6,15 @@ from __future__ import annotations
 
 import hashlib
 import threading
+from collections import OrderedDict
 
 from backend.utils.fs import fs_path
 
 _engine = None
 _engine_failed = False
 _lock = threading.Lock()
-_cache: dict[str, str] = {}
+_cache_lock = threading.Lock()
+_cache: OrderedDict[str, str] = OrderedDict()
 _CACHE_MAX = 200
 
 
@@ -52,13 +54,23 @@ def ocr_image(path) -> str:
     from pathlib import Path
 
     p = Path(path)
-    key = hashlib.sha1(fs_path(p).encode("utf-8", "ignore")).hexdigest()
-    if key in _cache:
-        return _cache[key]
-    text = _run(p.read_bytes())
-    if len(_cache) > _CACHE_MAX:
-        _cache.clear()
-    _cache[key] = text
+    fp = fs_path(p)
+    try:
+        st = Path(fp).stat()
+        raw_key = f"{fp}|{st.st_mtime_ns}|{st.st_size}"
+    except OSError:
+        raw_key = fp
+    key = hashlib.sha1(raw_key.encode("utf-8", "ignore")).hexdigest()
+    with _cache_lock:
+        if key in _cache:
+            _cache.move_to_end(key)
+            return _cache[key]
+    text = _run(Path(fp).read_bytes())
+    with _cache_lock:
+        _cache[key] = text
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_MAX:
+            _cache.popitem(last=False)
     return text
 
 

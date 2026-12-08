@@ -13,12 +13,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.config import VERSION, settings
 from backend.database import init_db
-from backend.services import brand
+from backend.services import brand, brand_guard
 from backend.security import require_access
 from backend.utils.logger import get_logger, setup_logging
 
@@ -87,6 +87,62 @@ app = FastAPI(
 
 _auth = [Depends(require_access)]
 
+# 启动即校验署名封印。被改名换皮的包不会静默崩溃（随机 traceback 只会让正版
+# 用户以为程序坏了），而是在每个入口上给出「这份包被动过，官方是免费的」说明。
+brand_guard.enforce()
+# 校验失败时唯一还放行的接口：界面要靠它渲染自检详情
+_INTEGRITY_PATH = "/api/system/integrity"
+
+_BLOCK_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title><style>
+body{{margin:0;padding:40px 20px;background:#0f172a;color:#e2e8f0;
+font:15px/1.9 "Microsoft YaHei",system-ui,sans-serif}}
+.wrap{{max-width:680px;margin:0 auto;background:#111827;border:1px solid #334155;
+border-radius:14px;padding:28px 30px}}
+h1{{font-size:20px;margin:0 0 6px;color:#f87171}}
+.det{{color:#94a3b8;font-size:13px;margin:0 0 18px;word-break:break-all}}
+p{{margin:0 0 14px}}a{{color:#22d3ee;word-break:break-all}}
+ul{{margin:0;padding-left:20px}}li{{margin:4px 0}}
+.tip{{font-size:13px;color:#94a3b8;border-top:1px solid #1f2937;padding-top:14px}}
+</style></head><body><div class="wrap"><h1>{title}</h1>
+<p class="det">{detail}</p><p>{message}</p><ul>{links}</ul>
+<p class="tip">{hint}</p></div></body></html>"""
+
+
+def _block_page(msg: dict) -> str:
+    import html
+
+    lines = msg.get("official_lines") or []
+    links = "".join(
+        f'<li>{html.escape(x["label"])}：<a href="{html.escape(x["url"])}" '
+        f'target="_blank" rel="noreferrer">{html.escape(x["url"])}</a></li>'
+        for x in lines
+    ) or "<li>项目地址见安装包内《使用说明.txt》</li>"
+    return _BLOCK_HTML.format(
+        title=html.escape(msg.get("title", "")),
+        detail=html.escape(msg.get("detail", "")),
+        message=html.escape(msg.get("message", "")),
+        links=links,
+        hint=html.escape(msg.get("hint", "")),
+    )
+
+
+@app.middleware("http")
+async def _brand_guard_middleware(request, call_next):
+    """署名封印校验失败：API 返回 403 说明，页面直接返回自包含的提示页。
+
+    提示页不依赖前端产物——换皮者删掉 dist 也拦不住这段说明被看到。
+    """
+    is_blocked, _ = brand_guard.blocked()
+    if not is_blocked or request.url.path.startswith(_INTEGRITY_PATH):
+        return await call_next(request)
+    msg = brand_guard.block_message()
+    headers = {"Cache-Control": "no-store"}
+    if request.url.path.startswith("/api/"):
+        return JSONResponse(status_code=403, content=msg, headers=headers)
+    return HTMLResponse(_block_page(msg), status_code=403, headers=headers)
+
 
 def _include(router):
     if router.prefix == "/api/auth":
@@ -96,12 +152,12 @@ def _include(router):
 
 
 from backend.api import (  # noqa: E402
-    auth, backup, bundles, catalog, dashboard, documents, logs, preview, processing,
-    reconciliation, recycle, review, rules, settings as settings_api, system,
+    auth, backup, bundles, catalog, dashboard, documents, logs, memory, preview, processing,
+    reconciliation, recycle, review, rules, settings as settings_api, smart_search, system,
 )
 
-for mod in (auth, system, documents, preview, processing, review, catalog, rules,
-            recycle, backup, bundles, reconciliation, settings_api, dashboard, logs):
+for mod in (auth, system, documents, preview, processing, review, catalog, rules, memory,
+            recycle, backup, bundles, reconciliation, smart_search, settings_api, dashboard, logs):
     _include(mod.router)
 
 

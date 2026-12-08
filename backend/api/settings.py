@@ -28,6 +28,7 @@ def _out() -> dict:
         "access_password_set": bool(settings.ACCESS_PASSWORD),
         "max_upload_mb": settings.MAX_UPLOAD_MB,
         "ocr_enabled": settings.OCR_ENABLED,
+        "ocr_max_pages": settings.OCR_MAX_PAGES,
         "ai": {"enabled": settings.AI_ENABLED, "base_url": settings.AI_BASE_URL,
                "model": settings.AI_MODEL, "timeout": settings.AI_TIMEOUT,
                "disable_thinking": settings.AI_DISABLE_THINKING,
@@ -67,7 +68,8 @@ def update(req: SettingsIn):
         "auto_archive_threshold": "AUTO_ARCHIVE_THRESHOLD", "review_threshold": "REVIEW_THRESHOLD",
         "w_rule": "W_RULE", "w_field": "W_FIELD", "w_keyword": "W_KEYWORD", "w_ai": "W_AI",
         "allow_overwrite": "ALLOW_OVERWRITE", "recycle_retention_days": "RECYCLE_RETENTION_DAYS",
-        "max_workers": "MAX_WORKERS", "host": "HOST", "access_password": "ACCESS_PASSWORD",
+        "max_workers": "MAX_WORKERS", "max_upload_mb": "MAX_UPLOAD_MB",
+        "host": "HOST", "access_password": "ACCESS_PASSWORD",
         "ocr_enabled": "OCR_ENABLED", "ocr_max_pages": "OCR_MAX_PAGES",
         "ai_enabled": "AI_ENABLED", "ai_base_url": "AI_BASE_URL", "ai_api_key": "AI_API_KEY",
         "ai_model": "AI_MODEL", "ai_timeout": "AI_TIMEOUT", "ai_disable_thinking": "AI_DISABLE_THINKING",
@@ -92,7 +94,12 @@ def update(req: SettingsIn):
             kwargs[field] = data[k]
     if "watch_dirs" in data:
         kwargs["WATCH_DIRS"] = json.dumps(data["watch_dirs"], ensure_ascii=False)
+    old_pwd = settings.ACCESS_PASSWORD
     settings.update(**kwargs)
+    if "ACCESS_PASSWORD" in kwargs and settings.ACCESS_PASSWORD != old_pwd:
+        from backend.security import revoke_all
+
+        revoke_all()
 
     if settings.HOST not in ("127.0.0.1", "localhost", "::1") and not settings.ACCESS_PASSWORD:
         import logging

@@ -83,8 +83,18 @@ async function resolve(d: any) {
   await selectRun(activeRun.value)
 }
 
-function exportRun(fmt: string) {
-  window.open(`/api/reconciliation/runs/${activeRun.value.id}/export?fmt=${fmt}`, '_blank')
+async function exportRun(fmt: string) {
+  if (!activeRun.value) return
+  const blob: any = await http.get(`/reconciliation/runs/${activeRun.value.id}/export`, {
+    params: { fmt },
+    responseType: 'blob',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `对账差异_${activeRun.value.id}.${fmt === 'xlsx' ? 'xlsx' : 'csv'}`
+  a.click()
+  URL.revokeObjectURL(url)
 }
 
 const ledgerView = ref<any>(null)

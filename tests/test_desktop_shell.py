@@ -132,7 +132,7 @@ def test_run_window_exposes_methods_without_js_api(fake_webview, monkeypatch):
     win = fake_webview[0]
     assert "js_api" not in win.kwargs
     assert sorted(win.exposed) == sorted(
-        ["info", "pick_directory", "quit", "open_external", "reveal_document"])
+        ["info", "pick_directory", "quit", "open_document", "open_external", "reveal_document"])
     assert opened == []            # 窗口正常，不该去开浏览器
     assert server.stopped is True
     assert desktop_app._read_window_state(desktop_app.Log(None))["pending"] is False

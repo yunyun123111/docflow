@@ -41,6 +41,20 @@ def main() -> int:
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
     from backend.config import settings
 
+    # 署名封印自检：被人改名换皮的副本直接拒绝启动（详见 backend/services/brand_guard.py）
+    from backend.services import brand_guard
+
+    brand_guard.enforce()
+    is_blocked, reason = brand_guard.blocked()
+    if is_blocked:
+        msg = brand_guard.block_message()
+        print(f"[DocFlow] {msg['title']}：{reason}")
+        print(f"[DocFlow] {msg['message']}")
+        for key, url in (msg.get("official") or {}).items():
+            print(f"[DocFlow] {key}: {url}")
+        print(f"[DocFlow] {msg['hint']}")
+        return 3
+
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     if args.lan and not settings.ACCESS_PASSWORD:
         pw = secrets.token_urlsafe(9)

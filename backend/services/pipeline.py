@@ -28,7 +28,9 @@ from backend.services import fields as fields_service
 from backend.services.archive import log_operation, move_file, sha256_file
 from backend.services.classifier import classify
 from backend.services.fingerprint import fingerprint as make_fp
-from backend.services.naming import render_name, render_path, template_for
+from backend.services.memory import record_hit
+from backend.services import naming, naming_memory
+from backend.services.naming import render_name, render_path
 from backend.services.parser import get_file_type, parse_file
 from backend.services.seal import check as seal_check
 from backend.utils.fs import safe_filename, unique_filename
@@ -289,9 +291,13 @@ class Pipeline:
         doc.has_seal = seal_check(path, doc.file_type)
         for name, (value, conf) in extracted.values.items():
             self._set_field(db, doc.id, name, str(value), "rule", conf)
+        for name, (value, conf) in cls.ai_fields.items():
+            if name not in extracted.values:
+                self._set_field(db, doc.id, name, str(value), "ai", conf)
         # 上一轮误判写错的字段必须清掉：重新识别只覆盖同名项，不删就会一直挂着假的「公司名称/金额」
+        keep_names = set(extracted.values) | set(cls.ai_fields)
         for stale in [x for x in doc.fields
-                      if x.source != "manual" and x.name not in extracted.values]:
+                      if x.source != "manual" and x.name not in keep_names]:
             db.delete(stale)
         doc.processed_at = datetime.now()
 
@@ -313,14 +319,18 @@ class Pipeline:
 
     def archive_auto(self, db: Session, doc: Document, cls) -> None:
         db.flush()
+        # 命中的样本/模板记一票：学习页靠它判断哪条记忆在真正干活
+        record_hit(db, cls.detail)
         ext = Path(doc.current_path).suffix
-        tpl = template_for(db, doc.document_type)
+        fields_map = self._fields_map(db, doc)
+        choice = naming.resolve_choice(db, doc.document_type)
         original = Path(doc.original_filename).stem
-        new_name = render_name(tpl.pattern, self._fields_map(db, doc), ext,
+        new_name = render_name(choice.pattern, fields_map, ext,
                                doc.document_type, cls.category_path, datetime.now(), original)
-        segments = render_path(settings.ARCHIVE_TEMPLATE, self._fields_map(db, doc),
+        segments = render_path(settings.ARCHIVE_TEMPLATE, fields_map,
                                doc.document_type, cls.category_path, datetime.now(), original)
         self.apply_archive(db, doc, segments, new_name)
+        naming.record_usage(db, choice)
 
     # ---------- 供审核确认复用 ----------
     def apply_archive(self, db: Session, doc: Document, segments: list[str], new_name: str) -> Path:
@@ -351,7 +361,7 @@ class Pipeline:
         return target
 
     def rename(self, db: Session, doc: Document, base: str) -> str:
-        """手动重命名（保持目录，只改名）。"""
+        """手动重命名（保持目录，只改名）；顺手把这次改名的命名习惯学下来。"""
         src = Path(doc.current_path)
         new_name = safe_filename(base, src.suffix)
         if new_name == src.name:
@@ -363,6 +373,11 @@ class Pipeline:
         doc.current_filename = target.name
         log_operation(db, "rename", document_id=doc.id, old_path=old, new_path=str(target))
         db.commit()
+        try:
+            # 用户亲手改的名字就是「这类文件该怎么叫」的一次标注：反推成命名格式存起来
+            naming_memory.learn(db, doc, target.name)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("命名格式学习失败 doc=%s: %s", doc.id, exc)
         return target.name
 
     @staticmethod

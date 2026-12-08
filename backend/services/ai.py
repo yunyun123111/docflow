@@ -70,16 +70,20 @@ def _retryable(exc: Exception) -> bool:
     return True
 
 
-def _chat(prompt: str, max_tokens: int = 0) -> str:
+def _chat(prompt: str, max_tokens: int = 0, system: str = "") -> str:
     import httpx
 
     url = settings.AI_BASE_URL.rstrip("/") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
     if settings.AI_API_KEY:
         headers["Authorization"] = f"Bearer {settings.AI_API_KEY}"
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
     payload = {
         "model": settings.AI_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "temperature": 0.1,
     }
     if settings.AI_DISABLE_THINKING:

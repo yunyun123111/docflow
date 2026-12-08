@@ -297,7 +297,7 @@ def _check_interrupted() -> dict:
         with SessionLocal() as db:
             stuck = db.query(Document).filter(Document.status == "processing").count()
             review = db.query(Document).filter(Document.status == "need_review").count()
-            overdue = db.query(RecycleItem).filter(RecycleItem.expires_at is not None,
+            overdue = db.query(RecycleItem).filter(RecycleItem.expires_at.isnot(None),
                                                    RecycleItem.expires_at < datetime.now()).count()
     except Exception as exc:  # noqa: BLE001
         return {"key": "queue", "label": "处理队列", "level": INFO,

@@ -196,7 +196,9 @@ def read_ledger_file(path: str | Path, sheet_map: dict | None = None) -> dict:
     """返回 {sheets: {name:kind}, contract:settlement:payment: rows}。"""
     import openpyxl
 
-    wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+    from backend.utils.fs import fs_path
+
+    wb = openpyxl.load_workbook(fs_path(path), read_only=True, data_only=True)
     sheets: dict[str, str] = {}
     collected: dict[str, list[dict]] = {"contract": [], "settlement": [], "payment": []}
     for ws in wb.worksheets:
@@ -994,13 +996,14 @@ def export_diffs_xlsx(db: Session, run_id: int) -> bytes:
 
 _thread: threading.Thread | None = None
 _stop = threading.Event()
+_active_interval: int | None = None
 _status: dict = {"running": False, "last_run": None, "last_run_id": None, "error": ""}
 
 
-def _loop() -> None:
+def _loop(stop: threading.Event) -> None:
     from backend.database import SessionLocal
 
-    while not _stop.is_set():
+    while not stop.is_set():
         try:
             with SessionLocal() as db:
                 run = run_reconciliation(db)
@@ -1009,18 +1012,28 @@ def _loop() -> None:
         except Exception as e:  # noqa: BLE001
             logger.warning("定时对账失败: %s", e)
             _status["error"] = str(e)
-        _stop.wait(max(10, settings.RECON_INTERVAL_MINUTES) * 60)
-    _status["running"] = False
+        stop.wait(max(10, settings.RECON_INTERVAL_MINUTES) * 60)
+    if stop is _stop:
+        _status["running"] = False
 
 
 def sync_scheduler() -> bool:
-    global _thread, _stop
+    global _thread, _stop, _active_interval
     if settings.RECON_ENABLED:
-        if not (_thread and _thread.is_alive()):
-            _stop = threading.Event()
-            _thread = threading.Thread(target=_loop, name="recon-scheduler", daemon=True)
-            _status["running"] = True
-            _thread.start()
+        interval = max(10, settings.RECON_INTERVAL_MINUTES)
+        if _thread and _thread.is_alive():
+            if _active_interval == interval:
+                return True
+            _stop.set()
+            _thread.join(timeout=2)
+        _stop = threading.Event()
+        _active_interval = interval
+        _thread = threading.Thread(target=_loop, args=(_stop,), name="recon-scheduler", daemon=True)
+        _status["running"] = True
+        _thread.start()
         return True
     _stop.set()
+    if _thread and _thread.is_alive():
+        _thread.join(timeout=2)
+    _active_interval = None
     return False

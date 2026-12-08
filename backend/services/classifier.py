@@ -1,18 +1,22 @@
 """分类聚合：规则命中 + 分类关键词打分 + 样例指纹匹配 + AI 兜底 → 最终建议。
 
 理念沿用旧版：规则优先、AI 只在不确定时介入；样例匹配是本地零 token 通道。
+学习记忆（格式样本 / 识别模板）见 services/memory.py，它是不确定时才该让位的本地通道。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from sqlalchemy.orm import Session
 
-from backend.models import Category, CategoryKeyword, DocumentSample
+from backend.config import settings
+from backend.models import Category, CategoryKeyword, RecognitionTemplate
 from backend.services import ai as ai_service
 from backend.services.confidence import combine, field_coverage
 from backend.services.fields import FIELD_COMPANY, FIELD_CONTRACT_NO, FIELD_COUNTERPARTY, _same_company
-from backend.services.fingerprint import fingerprint as make_fp
+from backend.services.memory import (field_names, loads, match_sample, match_template,
+                                     record_sample_usage, record_template_usage)
 from backend.services.rules import RuleHit, evaluate, header_span
 from backend.services.text_norm import normalize_for_match
 
@@ -29,6 +33,12 @@ class Classification:
     rule_hits: list[dict] = field(default_factory=list)
     ai_used: bool = False
     sample_used: bool = False
+    ai_fields: dict[str, tuple[str, float]] = field(default_factory=dict)
+
+
+@lru_cache(maxsize=1024)
+def _norm_kw(kw: str) -> str:
+    return normalize_for_match(kw)
 
 
 def _keyword_score(db: Session, text: str, filename: str) -> tuple[float, int | None]:
@@ -36,7 +46,10 @@ def _keyword_score(db: Session, text: str, filename: str) -> tuple[float, int | 
     body = normalize_for_match((filename + " " + (text or ""))[:4000])
     stat: dict[int, int] = {}
     for kw, cat_id in db.query(CategoryKeyword.keyword, CategoryKeyword.category_id).all():
-        c = body.count(normalize_for_match(kw))
+        nkw = _norm_kw(kw)
+        if not nkw:
+            continue
+        c = body.count(nkw)
         if c:
             stat[cat_id] = stat.get(cat_id, 0) + min(c, 5)
     if not stat:
@@ -74,14 +87,28 @@ def _category_by_title(db: Session, filename: str, head: str) -> int | None:
     return None
 
 
-def _sample_match(db: Session, text: str):
-    """样例库指纹命中（同模板文档，零 token）。"""
-    fp = make_fp(text)
-    if not fp:
-        return None
-    for s in db.query(DocumentSample).filter(DocumentSample.text_norm == fp).all():
-        return 0.95, s.document_type, s.category_id
-    return None
+class SampleHit:
+    """样本通道结果：kind 为 exact（同内容）/ layout（同版式不同内容）/ ""（未命中）。"""
+
+    __slots__ = ("score", "document_type", "category_id", "kind", "sample_id")
+
+    def __init__(self, score: float, document_type: str = "", category_id: int | None = None,
+                 kind: str = "", sample_id: int | None = None):
+        self.score, self.document_type, self.category_id = score, document_type, category_id
+        self.kind, self.sample_id = kind, sample_id
+
+
+def _sample_match(db: Session, text: str, anchors: set[str]) -> SampleHit:
+    """样例库命中（零 token）：精确指纹优先，其次版式指纹。"""
+    sample, score, kind = match_sample(db, text, anchors)
+    if sample is None:
+        return SampleHit(score)
+    return SampleHit(score, sample.document_type, sample.category_id, kind, sample.id)
+
+
+def _template_match(db: Session, doc_type: str, anchors: set[str]) -> RecognitionTemplate | None:
+    """识别模板命中：同类型且关键字段齐全（用户已经确认过这个类型怎么归档）。"""
+    return match_template(db, doc_type, anchors)
 
 
 def _merge_ai_fields(local: dict, ai_fields: dict) -> dict:
@@ -113,8 +140,9 @@ def classify(db: Session, filename: str, text: str, extracted: dict) -> Classifi
     kw_score, kw_cat = _keyword_score(db, text, filename)
     f_score = field_coverage(extracted)
 
-    sample = _sample_match(db, text)
-    sample_score, sample_type, sample_cat = sample if sample else (0.0, "", None)
+    anchors = field_names(extracted)
+    hit = _sample_match(db, text, anchors)
+    sample_score, sample_type, sample_cat = hit.score, hit.document_type, hit.category_id
 
     rule_type = rule_hit.rule.document_type if rule_hit else ""
     cat_from_rule = rule_hit.rule.category_id if rule_hit else None
@@ -129,8 +157,12 @@ def classify(db: Session, filename: str, text: str, extracted: dict) -> Classifi
         category_id = (cat_from_rule or sample_cat or _category_by_title(db, filename, head)
                        or _category_by_name(db, doc_type) or kw_cat)
 
+    # 模板是「用户已经确认过这个类型怎么归档」的记忆：命中就不必再问 AI
+    tpl = _template_match(db, doc_type, anchors)
+
     ai_score, ai_type, ai_cat, ai_used = 0.0, "", None, False
-    uncertain = max(rule_score, sample_score) < 0.75
+    merged_ai_fields: dict[str, tuple[str, float]] = {}
+    uncertain = not hit.kind and tpl is None and max(rule_score, sample_score) < 0.75
     if uncertain and ai_service.ai_enabled():
         data = ai_service.classify(text, filename)
         if data:
@@ -144,7 +176,11 @@ def classify(db: Session, filename: str, text: str, extracted: dict) -> Classifi
                      or db.query(Category).filter(Category.path.like(f"%{cat_name}%")).first())
                 ai_cat = c.id if c else None
             ai_fields = {str(k): str(v) for k, v in (data.get("fields") or {}).items() if v}
-            extracted = {**extracted, **{k: (v, 0.7) for k, v in _merge_ai_fields(extracted, ai_fields).items()}}
+            merged_ai_fields = {k: (v, 0.7) for k, v in _merge_ai_fields(extracted, ai_fields).items()}
+            if merged_ai_fields:
+                extracted = {**extracted, **merged_ai_fields}
+                f_score = field_coverage(extracted)
+                anchors = field_names(extracted)
 
     confidence, detail = combine(max(rule_score, sample_score), f_score, kw_score, ai_score)
     if not ai_used and ai_score == 0.0 and confidence < 1.0:
@@ -165,9 +201,26 @@ def classify(db: Session, filename: str, text: str, extracted: dict) -> Classifi
 
     final_type = doc_type or ai_type or "其他"
     final_cat = category_id or ai_cat or _category_by_name(db, final_type)
-    if sample_wins:
-        confidence = max(confidence, sample_score)
+    if tpl is None:
+        tpl = _template_match(db, final_type, anchors)   # 类型来自 AI 时再补一次
+
+    memory: dict = {}
+    if hit.kind:
+        memory = {"sample_id": hit.sample_id, "sample_kind": hit.kind, "sample_score": sample_score}
         detail["sample"] = sample_score
+        if sample_wins:
+            # 版式命中只要过了阈值就是「用户亲手教过的同一类单据」，直接给到自动归档档；
+            # 精确命中本来就是最强证据，按原分走。
+            confidence = max(confidence, sample_score if hit.kind == "exact"
+                             else settings.SAMPLE_AUTO_CONFIDENCE)
+    if tpl is not None:
+        if tpl.category_id:
+            final_cat = tpl.category_id
+        confidence = max(confidence, settings.TEMPLATE_CONFIDENCE)
+        memory = {**memory, "template_id": tpl.id,
+                  "template_fields": loads(tpl.require_fields, [])}
+    if memory:
+        detail["memory"] = memory
 
     path_name = ""
     if final_cat:
@@ -179,4 +232,5 @@ def classify(db: Session, filename: str, text: str, extracted: dict) -> Classifi
         rule_hits=[{"rule_id": h.rule.id, "name": h.rule.name, "score": h.score,
                      "where": h.where} for h in hits],
         ai_used=ai_used, sample_used=sample_wins,
+        ai_fields=merged_ai_fields,
     )
