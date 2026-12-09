@@ -284,6 +284,18 @@ def test_our_company_setting_survives_new_documents(db, monkeypatch):
     assert b.customer == "山西宏达钢铁有限公司"
     assert b.name == f"{cno} · 山西宏达钢铁有限公司"
 
+
+def test_multiple_our_companies_split_bundle_and_pick_matched_entity(db, monkeypatch):
+    """配置多个本公司名称时，业务包的我方主体取实际命中的那家公司，而不是拼在一起的整串配置。"""
+    monkeypatch.setattr(settings, "OUR_COMPANY", "华山云创供应链科技有限公司，华山云创贸易有限公司")
+    cno1 = "XS-2026-6304"
+    _doc(db, "销售合同6304.txt", "合同", "销售合同", cno=cno1,
+         party="华山云创贸易有限公司", company="山西宏达钢铁有限公司")
+    b1 = db.query(Bundle).filter(Bundle.contract_key == "XS20266304").first()
+    assert b1.our_entity == "华山云创贸易有限公司"
+    assert b1.customer == "山西宏达钢铁有限公司"
+    assert b1.name == f"{cno1} · 山西宏达钢铁有限公司"
+
 def test_rebuild_backfills_history(db):
     """历史数据：删掉包后 rebuild_all 依据归档文档重新长出来，手工包不被抢。"""
     cno = "XS-2026-4001"
@@ -506,6 +518,10 @@ def test_company_selfcheck_points_at_the_fix(db, monkeypatch):
     monkeypatch.setattr(settings, "OUR_COMPANY", "华山云创供应链科技有限公司")
     ok = _check_company()
     assert ok["level"] == "ok" and ok["message"] == "华山云创供应链科技有限公司", ok
+
+    monkeypatch.setattr(settings, "OUR_COMPANY", "华山云创供应链科技有限公司, 华山云创贸易有限公司")
+    ok2 = _check_company()
+    assert ok2["level"] == "ok" and ok2["message"] == "华山云创供应链科技有限公司、华山云创贸易有限公司", ok2
 
 
 def test_list_bundles_filters_and_pagination(client, db):

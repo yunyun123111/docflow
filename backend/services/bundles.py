@@ -145,23 +145,39 @@ def is_contract_role(role: str) -> bool:
 
 
 def _parties_of(fields: dict[str, str]) -> tuple[str, str]:
-    """(我方主体, 对方客户)：本公司名称设置优先，且两者绝不返回同一个值。
+    """(我方主体, 对方客户)：本公司名称设置优先（支持多个），且两者绝不返回同一个值。
 
     从前 fields 把文中第一个公司名同时写进「公司名称」和「对方单位」，于是包上的客户
     和我方主体都是对方，合并建议拿我方主体比对永远相等，配对全错。
     """
     from backend.config import settings
-    from backend.services.fields import FIELD_COMPANY, FIELD_COUNTERPARTY
+    from backend.services.fields import FIELD_COMPANY, FIELD_COUNTERPARTY, is_our_company
 
     _, _, _, norm_text, _, _ = _helpers()
     party = (fields.get(FIELD_COUNTERPARTY, "") or "").strip()
     company = (fields.get(FIELD_COMPANY, "") or "").strip()
-    ours = (settings.OUR_COMPANY or "").strip()
-    if not ours:
+    ours_list = settings.our_companies
+    if not ours_list:
         # 没填本公司：只有两个名字确实不同才敢说第二个是我方，否则宁可留空
         ours = company if company and norm_text(company) != norm_text(party) else ""
-    other = party if party and norm_text(party) != norm_text(ours) else (
-        company if company and norm_text(company) != norm_text(ours) else "")
+        other = party if party and norm_text(party) != norm_text(ours) else (
+            company if company and norm_text(company) != norm_text(ours) else "")
+        return ours, other
+
+    # 已配置本公司：优先取文档里命中的我方主体；单公司配置时兼容字段缺失/污染的老数据回落到唯一本公司
+    ours = ""
+    if company and is_our_company(company, ours_list):
+        ours = company
+    elif party and is_our_company(party, ours_list):
+        ours = party
+    elif len(ours_list) == 1:
+        ours = ours_list[0]
+
+    other = ""
+    for cand in (party, company):
+        if cand and not is_our_company(cand, ours_list):
+            other = cand
+            break
     return ours, other
 
 
@@ -357,10 +373,18 @@ def refresh_bundle(db: Session, bundle: Bundle) -> Bundle:
         bundle.contract_key = new_key
         ours, other = _parties_of(pf)
         # 设置里的本公司名称直接生效，不必等用户重新识别一遍历史文档
+        from backend.config import settings as _cfg
+        from backend.services.fields import is_our_company
+
+        ours_list = _cfg.our_companies
         if ours:
             bundle.our_entity = ours[:200]
+        elif ours_list and bundle.our_entity and not is_our_company(bundle.our_entity, ours_list):
+            bundle.our_entity = ""
         if other:
             bundle.customer = other[:200]
+        elif ours_list and bundle.customer and is_our_company(bundle.customer, ours_list):
+            bundle.customer = ""
         bundle.amount = to_decimal(pf.get(FIELD_AMOUNT, ""))
         bundle.sign_date = to_date(pf.get(FIELD_DATE, ""))
         if bundle.source == "auto":

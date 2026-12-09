@@ -120,14 +120,15 @@ def _merge_ai_fields(local: dict, ai_fields: dict) -> dict:
     - AI 只能补位：公司名称必须是本公司，对方单位必须不是本公司。
     """
     from backend.config import settings
+    from backend.services.fields import is_our_company
 
-    ours = (settings.OUR_COMPANY or "").strip()
+    ours = settings.our_companies
     merged = {k: v for k, v in ai_fields.items() if k not in (FIELD_COMPANY, FIELD_COUNTERPARTY)}
     comp = (ai_fields.get(FIELD_COMPANY) or "").strip()
-    if FIELD_COMPANY not in local and comp and ours and _same_company(comp, ours):
+    if FIELD_COMPANY not in local and comp and ours and is_our_company(comp, ours):
         merged[FIELD_COMPANY] = comp
     cp = (ai_fields.get(FIELD_COUNTERPARTY) or "").strip()
-    if FIELD_COUNTERPARTY not in local and cp and not (ours and _same_company(cp, ours)):
+    if FIELD_COUNTERPARTY not in local and cp and not (ours and is_our_company(cp, ours)):
         merged[FIELD_COUNTERPARTY] = cp
     return merged
 

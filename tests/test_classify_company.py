@@ -74,3 +74,24 @@ def test_merge_drops_company_when_our_company_unset(monkeypatch):
     monkeypatch.setattr(settings, "OUR_COMPANY", "")
     out = _merge_ai_fields({}, {FIELD_COMPANY: "随便哪家公司"})
     assert FIELD_COMPANY not in out
+
+
+def test_multiple_our_companies_in_ai_prompt_and_merge(monkeypatch):
+    seen = {}
+
+    def fake_chat(prompt, max_tokens=0):
+        seen["prompt"] = prompt
+        return json.dumps({"confidence": 0.9}, ensure_ascii=False)
+
+    monkeypatch.setattr(settings, "AI_ENABLED", True)
+    monkeypatch.setattr(settings, "AI_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setattr(settings, "AI_MODEL", "m")
+    monkeypatch.setattr(settings, "OUR_COMPANY", "华山云创科技有限公司, 华山云创贸易有限公司")
+    monkeypatch.setattr(ai, "_chat", fake_chat)
+    ai.classify("合同正文", "c.pdf")
+    assert "华山云创科技有限公司、华山云创贸易有限公司" in seen["prompt"]
+
+    # 命中第二个本公司名也允许补进公司字段，且不得被填进对方单位
+    out = _merge_ai_fields({}, {FIELD_COMPANY: "华山云创贸易有限公司", FIELD_COUNTERPARTY: "华山云创科技有限公司"})
+    assert out.get(FIELD_COMPANY) == "华山云创贸易有限公司"
+    assert FIELD_COUNTERPARTY not in out

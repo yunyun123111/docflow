@@ -61,6 +61,15 @@ def test_our_company_setting_decides_who_is_us(monkeypatch):
     assert _v(ex, F.FIELD_COUNTERPARTY) == "山西宏达钢铁有限公司", ex.values
 
 
+def test_multiple_our_companies_setting(monkeypatch):
+    """支持多个本公司名称（逗号/顿号/分号分隔），任一命中即判为我方，另一方为对方。"""
+    monkeypatch.setattr(settings, "OUR_COMPANY", "华山云创供应链科技（山西）有限公司、华山云创贸易有限公司；华山云创物流公司")
+    ex = F.extract("合同.txt", "矿石采购合同\n甲方：山西宏达钢铁有限公司\n"
+                   "乙方：华山云创贸易有限公司\n")
+    assert _v(ex, F.FIELD_COMPANY) == "华山云创贸易有限公司", ex.values
+    assert _v(ex, F.FIELD_COUNTERPARTY) == "山西宏达钢铁有限公司", ex.values
+
+
 def test_our_company_not_minted_into_coverage(monkeypatch):
     """本公司名称没在文档里出现时不写字段：白送的字段覆盖率会让误判直接自动归档。"""
     monkeypatch.setattr(settings, "OUR_COMPANY", "别的公司有限公司")

@@ -353,9 +353,10 @@ def _check_company() -> dict:
     from backend.database import SessionLocal
     from backend.models import Bundle
 
-    ours = (settings.OUR_COMPANY or "").strip()
+    ours = settings.our_companies
     if ours:
-        return {"key": "company", "label": "本公司名称", "level": OK, "message": ours, "detail": "", "fix": None}
+        return {"key": "company", "label": "本公司名称", "level": OK,
+                "message": "、".join(ours), "detail": "", "fix": None}
     try:
         with SessionLocal() as db:
             same = db.query(Bundle).filter(Bundle.customer != "", Bundle.our_entity != "",

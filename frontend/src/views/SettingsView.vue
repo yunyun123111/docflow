@@ -305,11 +305,11 @@ onActivated(load)
             </div>
             <div class="row">
               <span class="muted">本公司名称</span>
-              <el-input v-model="s.our_company" size="small" style="max-width: 320px"
-                        placeholder="例：华山云创供应链科技（山西）有限公司" />
+              <el-input v-model="s.our_company" size="small" style="max-width: 420px"
+                        placeholder="例：华山云创有限公司、子公司B有限公司（多个用逗号或顿号分隔）" />
             </div>
             <div class="hint" style="margin: 6px 0 8px">
-              填了才分得清「我方 / 对方」：业务包的客户取文中不是本公司的另一方，合并建议也按它判断是不是同一家公司。
+              填了才分得清「我方 / 对方」（支持多个名称，用逗号、顿号或分号分隔）：业务包的客户取文中不是本公司的另一方，合并建议也按它判断是不是同一家公司。
               留空时按文中出现顺序猜，历史包可在<el-button link type="primary" size="small" @click="router.push('/bundles')">文档归集</el-button>点「重建归集」重算。
             </div>
             <div class="row">

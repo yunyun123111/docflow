@@ -115,8 +115,8 @@ def classify(text: str, filename: str) -> dict | None:
     if not ai_enabled():
         return None
     snippet = text[: settings.AI_MAX_TEXT_LENGTH]
-    ours = (settings.OUR_COMPANY or "").strip()
-    head = f"本公司名称：{ours}\n" if ours else "本公司名称：（未设置，公司名称一律留空）\n"
+    ours = settings.our_companies
+    head = f"本公司名称：{'、'.join(ours)}\n" if ours else "本公司名称：（未设置，公司名称一律留空）\n"
     prompt = f"{CLASSIFY_PROMPT}{head}\n文件名：{filename}\n---\n{snippet}"
     for attempt in range(1 + max(0, settings.AI_MAX_RETRIES)):
         try:

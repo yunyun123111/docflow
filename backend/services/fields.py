@@ -97,6 +97,15 @@ def _same_company(a: str, b: str) -> bool:
     return _COMPANY_NOISE_RE.sub("", a or "") == _COMPANY_NOISE_RE.sub("", b or "")
 
 
+def is_our_company(name: str, ours: list[str] | None = None) -> bool:
+    """判断公司名是否命中任一已配置的「本公司名称」（忽略空格与全半角括号）。"""
+    cand = (name or "").strip()
+    if not cand:
+        return False
+    targets = settings.our_companies if ours is None else ours
+    return any(_same_company(cand, t) for t in targets)
+
+
 def _parties(body: str) -> list[str]:
     """文中出现过的当事方公司，按出现顺序去重。"""
     out: list[str] = []
@@ -180,13 +189,13 @@ def extract(filename: str, text: str) -> Extracted:
         values[FIELD_AMOUNT] = amount
 
     parties = _parties(body[:6000])
-    ours = (settings.OUR_COMPANY or "").strip()
+    ours = settings.our_companies
     if ours:
         # 本公司名称是全局口径：文档里出现过才算证据，没出现也不硬塞进字段（免得白送字段覆盖率）
-        mine = next((x for x in parties if _same_company(x, ours)), "")
+        mine = next((x for x in parties if is_our_company(x, ours)), "")
         if mine:
             values[FIELD_COMPANY] = (mine, 0.7)
-        other = next((x for x in parties if not _same_company(x, ours)), "")
+        other = next((x for x in parties if not is_our_company(x, ours)), "")
         if other:
             values[FIELD_COUNTERPARTY] = (other, 0.7)
     elif parties:
