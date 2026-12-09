@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from backend.config import settings
 from backend.services import selfcheck
@@ -49,6 +49,7 @@ def _out() -> dict:
                    "amount_tolerance": settings.BUNDLE_MERGE_AMOUNT_TOLERANCE,
                    "date_window_days": settings.BUNDLE_MERGE_DATE_WINDOW_DAYS},
         "auto_backup": {"enabled": settings.AUTO_BACKUP_ENABLED, "keep": settings.AUTO_BACKUP_KEEP},
+        "update": {"enabled": settings.UPDATE_CHECK_ENABLED, "custom_url": settings.UPDATE_CHECK_URL},
         "lan_hint": "host=0.0.0.0 时请务必设置访问密码",
     }
 
@@ -88,10 +89,16 @@ def update(req: SettingsIn):
         "bundle_merge_amount_tolerance": "BUNDLE_MERGE_AMOUNT_TOLERANCE",
         "bundle_merge_date_window_days": "BUNDLE_MERGE_DATE_WINDOW_DAYS",
         "auto_backup_enabled": "AUTO_BACKUP_ENABLED", "auto_backup_keep": "AUTO_BACKUP_KEEP",
+        "update_check_enabled": "UPDATE_CHECK_ENABLED", "update_check_url": "UPDATE_CHECK_URL",
     }
     for k, field in simple_map.items():
         if k in data:
             kwargs[field] = data[k]
+    if "UPDATE_CHECK_URL" in kwargs:
+        custom_url = str(kwargs["UPDATE_CHECK_URL"]).strip()
+        if custom_url and not custom_url.startswith(("http://", "https://")):
+            raise HTTPException(400, "更新源地址必须以 http:// 或 https:// 开头")
+        kwargs["UPDATE_CHECK_URL"] = custom_url
     if "watch_dirs" in data:
         kwargs["WATCH_DIRS"] = json.dumps(data["watch_dirs"], ensure_ascii=False)
     old_pwd = settings.ACCESS_PASSWORD
@@ -107,11 +114,12 @@ def update(req: SettingsIn):
         logging.getLogger("settings").warning("已开放局域网监听但未设置访问密码，存在未授权访问风险")
 
     # 联动后台服务
-    from backend.services import email_ingest, reconciliation, watcher
+    from backend.services import email_ingest, reconciliation, updater, watcher
 
     watcher.sync_from_settings()
     email_ingest.sync_from_settings()
     reconciliation.sync_scheduler()
+    updater.reset_cache()
     selfcheck.invalidate()
     return _out()
 

@@ -7,6 +7,7 @@ import SelfCheckPanel from './components/SelfCheckPanel.vue'
 import SideMenu from './components/SideMenu.vue'
 import BrandLogo from './components/BrandLogo.vue'
 import { useResponsive } from './composables/useResponsive'
+import { useUpdateCheck } from './composables/useUpdateCheck'
 import { BRAND_FOOT, LOGIN_FREE_LINE, OFFICIAL_REPO } from './brand'
 
 // 侧栏与登录框的署名来自 src/brand.ts（前端唯一真源）：
@@ -22,6 +23,11 @@ const loginVisible = ref(false)
 const password = ref('')
 const loginError = ref('')
 const badges = ref<any>({ review: 0 })
+const { updateInfo, checking: checkingUpdate, shouldNotify, checkForUpdates, openDownload } = useUpdateCheck()
+const sideBadges = computed(() => ({
+  ...badges.value,
+  update: shouldNotify.value ? '新' : 0,
+}))
 const job = ref<any>(null)
 const status = ref<any>(null)
 const info = ref<any>(null)
@@ -52,11 +58,17 @@ const runtimeLabel = computed(() => {
   return info.value.frozen ? `桌面版 v${info.value.version}` : `源码版 v${info.value.version}`
 })
 
-async function checkAuth() {
+async function checkAuth(): Promise<boolean> {
   try {
     const st: any = await http.get('/auth/status')
-    if (st.password_required && !localStorage.getItem(TOKEN_KEY)) loginVisible.value = true
-  } catch { /* 服务还没起来时静默重试 */ }
+    if (st.password_required && !localStorage.getItem(TOKEN_KEY)) {
+      loginVisible.value = true
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
 }
 
 async function doLogin() {
@@ -97,7 +109,9 @@ async function refreshStatus() {
 }
 
 async function refreshAll() {
-  await Promise.all([checkAuth(), refreshBadges(), refreshJob(), refreshStatus()])
+  const authed = await checkAuth()
+  await Promise.all([refreshBadges(), refreshJob(), refreshStatus()])
+  if (authed) void checkForUpdates({ force: false, silent: true })
   try { info.value = await http.get('/system/info') } catch { /* 忽略 */ }
 }
 
@@ -164,7 +178,7 @@ onBeforeUnmount(() => {
         <div class="brand" @click="collapsed = !collapsed" :title="collapsed ? '展开导航' : '收起导航'">
           <BrandLogo :size="32" :show-text="!collapsed" />
         </div>
-        <SideMenu :collapsed="collapsed" :badges="badges" />
+        <SideMenu :collapsed="collapsed" :badges="sideBadges" />
         <div v-if="!collapsed" class="aside-foot">
           <div v-if="!helpCardHidden" class="help-card">
             <span class="help-chip">?</span>
@@ -224,7 +238,10 @@ onBeforeUnmount(() => {
 
           <el-popover placement="bottom-end" :width="320" trigger="click">
             <template #reference>
-              <button class="avatar" title="运行信息"><el-icon :size="16"><InfoFilled /></el-icon></button>
+              <button class="avatar" :title="shouldNotify ? `运行信息（发现新版本 v${updateInfo?.latest_version}）` : '运行信息'">
+                <el-icon :size="16"><InfoFilled /></el-icon>
+                <span v-if="shouldNotify" class="avatar-dot" />
+              </button>
             </template>
             <div v-if="info" class="runtime">
               <div><b>{{ runtimeLabel }}</b><span class="muted"> · {{ info.os }}</span></div>
@@ -232,7 +249,17 @@ onBeforeUnmount(() => {
               <div class="muted hint mono break">{{ info.data_dir }}</div>
               <div class="muted hint">界面资源：{{ info.frontend_bundled ? '已内置' : '缺失（请重新构建）' }}</div>
               <div class="muted hint">监听：{{ info.host }} · 已运行 {{ Math.floor(info.uptime_seconds / 60) }} 分钟</div>
+              <div v-if="updateInfo?.has_update" class="update-pop">
+                <span>发现新版本 <b>{{ updateInfo.tag || `v${updateInfo.latest_version}` }}</b></span>
+                <div class="op">
+                  <el-button size="small" type="primary" @click="router.push('/about')">查看更新</el-button>
+                  <el-button size="small" plain @click="openDownload(updateInfo.recommended_asset?.download_url || updateInfo.release_url)">
+                    立即下载
+                  </el-button>
+                </div>
+              </div>
               <div class="op">
+                <el-button size="small" :loading="checkingUpdate" @click="checkForUpdates({ force: true })">检查更新</el-button>
                 <el-button size="small" @click="helpOpen = true">快捷键</el-button>
                 <el-button v-if="desktop.available" size="small" @click="desktop.quit()">退出应用</el-button>
                 <el-button size="small" text type="danger" @click="logout">退出登录</el-button>
@@ -273,7 +300,7 @@ onBeforeUnmount(() => {
         <div class="brand" @click="navOpen = false">
           <BrandLogo :size="32" />
         </div>
-        <SideMenu :badges="badges" @navigate="navOpen = false" />
+        <SideMenu :badges="sideBadges" @navigate="navOpen = false" />
       </el-drawer>
 
       <el-dialog v-model="loginVisible" title="DocFlow 登录" width="360px" :close-on-click-modal="false"
@@ -365,12 +392,16 @@ html.dark .help-btn { background: #eef7e6; color: #12281a; }
   place-items: center; background: var(--df-surface); color: var(--el-text-color-regular);
   box-shadow: var(--df-shadow-sm); }
 .icon-btn:hover { color: var(--df-green-deep); }
-.avatar { width: 38px; height: 38px; border-radius: 50%; border: none; cursor: pointer; display: grid;
+.avatar { position: relative; width: 38px; height: 38px; border-radius: 50%; border: none; cursor: pointer; display: grid;
   place-items: center; color: #fff; background: var(--df-green);
   box-shadow: 0 10px 20px -10px rgba(62, 183, 90, .95); }
 .avatar:hover { background: var(--df-green-deep); }
+.avatar-dot { position: absolute; top: 1px; right: 1px; width: 9px; height: 9px; border-radius: 50%;
+  background: var(--el-color-warning); border: 2px solid var(--df-surface); }
 
 .runtime { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
+.update-pop { margin-top: 6px; padding: 8px 10px; border-radius: 10px; background: var(--df-tint);
+  color: var(--df-green-ink); font-size: 12.5px; }
 .break { word-break: break-all; }
 .op { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 .err { color: var(--el-color-danger); margin-top: 8px; font-size: 13px; }

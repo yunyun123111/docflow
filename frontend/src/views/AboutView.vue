@@ -6,11 +6,13 @@
  * 截图或录屏即可留存授权指纹，作为纠纷举证依据；工作区页面不加水印。
  */
 import { computed, onMounted, ref } from 'vue'
-import { SuccessFilled, WarningFilled } from '@element-plus/icons-vue'
+import { Refresh, SuccessFilled, WarningFilled } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import BrandLogo from '../components/BrandLogo.vue'
 import http from '../api/client'
 import { BRAND_AUTHOR, OFFICIAL_RELEASES } from '../brand'
+import { formatBytes, useUpdateCheck } from '../composables/useUpdateCheck'
+import { fmtTime } from '../utils/format'
 
 const brand = ref<any>(null)
 const license = ref<any>(null)
@@ -19,6 +21,14 @@ const loading = ref(false)
 const licenseDialog = ref(false)
 const licenseLoading = ref(false)
 const tab = ref('zh')
+const {
+  updateInfo,
+  checking: checkingUpdate,
+  loadStatus: loadUpdateStatus,
+  checkForUpdates,
+  ignoreVersion,
+  openDownload,
+} = useUpdateCheck()
 
 /** 单个接口失败不该拖垮整页：授权校验区恰恰是最需要独立显示的部分。 */
 async function getOr(url: string) {
@@ -34,6 +44,7 @@ async function load() {
   try {
     const [b, l, i] = await Promise.all([
       getOr('/system/brand'), getOr('/system/license'), getOr('/system/integrity'),
+      loadUpdateStatus(),
     ])
     brand.value = b
     license.value = l
@@ -42,6 +53,20 @@ async function load() {
     loading.value = false
   }
 }
+
+const updateTag = computed(() => {
+  const u = updateInfo.value
+  if (!u || u.status === 'idle') return { type: 'info', text: '尚未检查' }
+  if (u.status === 'disabled') return { type: 'info', text: '已关闭自动检测' }
+  if (u.has_update) {
+    return {
+      type: u.ignored ? 'info' : 'warning',
+      text: `发现新版本 ${u.tag || `v${u.latest_version}`}${u.ignored ? '（已忽略提醒）' : ''}`,
+    }
+  }
+  if (u.ok) return { type: 'success', text: '已是最新版本' }
+  return { type: 'warning', text: '检查未完成' }
+})
 
 const badChecks = computed(() => ((integrity.value?.checks ?? []) as any[]).filter((c) => !c.ok))
 const sealTag = computed(() => {
@@ -115,6 +140,83 @@ onMounted(load)
         </el-descriptions-item>
         <el-descriptions-item label="版权声明">{{ brand?.copyright }}</el-descriptions-item>
       </el-descriptions>
+    </el-card>
+
+    <el-card shadow="never" class="mt">
+      <template #header>
+        <div class="upd-head">
+          <div>
+            <b>版本更新</b>
+            <el-tag :type="updateTag.type" size="small" effect="light" class="hdr-tag">{{ updateTag.text }}</el-tag>
+          </div>
+          <el-button size="small" type="primary" plain :icon="Refresh" :loading="checkingUpdate"
+                     @click="checkForUpdates({ force: true })">
+            检查更新
+          </el-button>
+        </div>
+      </template>
+
+      <div class="upd-meta">
+        <span>当前版本：<b>v{{ updateInfo?.current_version || brand?.version || '—' }}</b></span>
+        <span v-if="updateInfo?.latest_version">最新版本：<b>{{ updateInfo.tag || `v${updateInfo.latest_version}` }}</b></span>
+        <span v-if="updateInfo?.checked_at" class="hint">上次检查：{{ fmtTime(updateInfo.checked_at, true) }}</span>
+        <span class="hint">自动检测：{{ updateInfo?.auto_check_enabled === false ? '已关闭' : '已开启' }}</span>
+      </div>
+
+      <el-alert v-if="updateInfo?.has_update" type="warning" :closable="false" show-icon class="mt">
+        <template #title>
+          <span>
+            发现新版本 {{ updateInfo.release_name || updateInfo.tag || `v${updateInfo.latest_version}` }}
+            <span v-if="updateInfo.published_at" class="hint" style="margin-left: 8px">
+              发布于 {{ fmtTime(updateInfo.published_at) }}
+            </span>
+          </span>
+        </template>
+        <template #default>
+          <pre v-if="updateInfo.release_notes" class="release-notes">{{ updateInfo.release_notes }}</pre>
+          <div class="upd-actions">
+            <el-button v-if="updateInfo.recommended_asset" size="small" type="primary"
+                       @click="openDownload(updateInfo.recommended_asset.download_url)">
+              下载 {{ updateInfo.recommended_asset.name }}
+              <span v-if="updateInfo.recommended_asset.size">（{{ formatBytes(updateInfo.recommended_asset.size) }}）</span>
+            </el-button>
+            <el-button size="small" plain @click="openDownload(updateInfo.release_url)">前往发布页</el-button>
+            <el-button v-if="!updateInfo.ignored" size="small" text
+                       @click="ignoreVersion(updateInfo.latest_version)">
+              忽略此版本提醒
+            </el-button>
+            <el-button v-else size="small" text type="primary" @click="ignoreVersion('')">
+              恢复此版本提醒
+            </el-button>
+          </div>
+          <div v-if="(updateInfo.assets?.length || 0) > 1" class="asset-list">
+            <span class="hint">全部安装包：</span>
+            <el-button v-for="a in updateInfo.assets" :key="a.name" link type="primary" size="small"
+                       @click="openDownload(a.download_url)">
+              {{ a.name }}<span v-if="a.size">（{{ formatBytes(a.size) }}）</span>
+            </el-button>
+          </div>
+        </template>
+      </el-alert>
+
+      <el-alert v-else-if="updateInfo?.status === 'error' && updateInfo.error" type="info" :closable="false"
+                show-icon class="mt" :title="updateInfo.error">
+        <template #default>
+          <el-button link type="primary" size="small" @click="openDownload(updateInfo.release_url)">
+            在浏览器中打开 GitHub Releases
+          </el-button>
+        </template>
+      </el-alert>
+
+      <p v-else-if="updateInfo?.ok && !updateInfo.has_update" class="hint mt8" style="margin-bottom: 0">
+        当前运行的 v{{ updateInfo.current_version }} 已是最新正式版本。
+        <el-button link type="primary" size="small" @click="openDownload(updateInfo.release_url)">
+          查看历史发布说明
+        </el-button>
+      </p>
+      <p v-else class="hint mt8" style="margin-bottom: 0">
+        点击右上角「检查更新」，将从官方发布渠道获取最新版本信息（不上传任何本机文件或文档数据）。
+      </p>
     </el-card>
 
     <el-card v-if="integrity" shadow="never" class="mt">
@@ -227,4 +329,11 @@ onMounted(load)
 .license { max-height: 60vh; overflow: auto; white-space: pre-wrap; word-break: break-word;
   font-size: 12.5px; line-height: 1.75; color: var(--df-ink-2); background: var(--df-surface-2);
   border: 1px solid var(--df-line); border-radius: 8px; padding: 14px 16px; margin: 0; }
+.upd-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.upd-meta { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--df-ink-2); }
+.upd-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.asset-list { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.release-notes { max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  font-size: 12.5px; line-height: 1.6; color: var(--df-ink-2); background: var(--df-surface);
+  border: 1px solid var(--df-line); border-radius: 8px; padding: 10px 12px; margin: 6px 0 0; }
 </style>

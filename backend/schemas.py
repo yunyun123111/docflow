@@ -170,6 +170,12 @@ class SettingsIn(BaseModel):
     recon_interval_minutes: int | None = None
     auto_backup_enabled: bool | None = None
     auto_backup_keep: int | None = None
+    update_check_enabled: bool | None = None
+    update_check_url: str | None = None
+
+
+class UpdateIgnoreRequest(BaseModel):
+    version: str = ""
 
 
 class BackupCreateRequest(BaseModel):

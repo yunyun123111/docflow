@@ -20,7 +20,7 @@ RES_DIR = Path(str(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent.
 # BASE_DIR：可写数据根。打包后落在 %LOCALAPPDATA%\DocFlow，换 exe 不丢数据、不需要管理员权限
 _HOME = RES_DIR if not IS_FROZEN else Path(os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA') or str(Path.home())) / 'DocFlow'
 BASE_DIR = Path(os.environ.get('DOCFLOW_HOME') or str(_HOME))
-VERSION = '2.5.1'
+VERSION = '2.5.2'
 _COMPANY_SPLIT_RE = re.compile(r"[,，、;；\r\n]+")
 
 
@@ -129,6 +129,10 @@ class Settings(BaseSettings):
     # 自动备份
     AUTO_BACKUP_ENABLED: bool = True
     AUTO_BACKUP_KEEP: int = 7
+
+    # 更新检测
+    UPDATE_CHECK_ENABLED: bool = True
+    UPDATE_CHECK_URL: str = ""  # 留空则使用官方 GitHub Releases API
 
     @property
     def document_root(self) -> Path: return Path(self.DOCUMENT_ROOT)

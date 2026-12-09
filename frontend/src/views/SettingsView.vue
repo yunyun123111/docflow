@@ -5,6 +5,7 @@ import { useRouter } from 'vue-router'
 import http, { desktop } from '../api/client'
 import SelfCheckPanel from '../components/SelfCheckPanel.vue'
 import TemplateField from '../components/TemplateField.vue'
+import { useUpdateCheck } from '../composables/useUpdateCheck'
 import { ARCHIVE_PRESETS, ARCHIVE_TOKENS, RENAME_PRESETS, RENAME_TOKENS } from '../utils/templates'
 import { fmtTime } from '../utils/format'
 
@@ -20,9 +21,17 @@ const watchDirsText = ref('')
 const backups = ref<any[]>([])
 const components = ref<any>(null)
 const info = ref<any>(null)
+const {
+  updateInfo,
+  checking: checkingUpdate,
+  loadStatus: loadUpdateStatus,
+  checkForUpdates,
+  openDownload,
+} = useUpdateCheck()
 
 async function load() {
   s.value = await http.get('/settings')
+  if (!s.value.update) s.value.update = { enabled: true, custom_url: '' }
   // 后端存的是小数容差，界面上按百分比更好读，也更好改
   s.value.bundle.amount_tolerance_pct = Math.round(Number(s.value.bundle.amount_tolerance || 0) * 1000) / 10
   s.value.recon_payment_pct = Math.round(Number(s.value.recon_payment_tolerance_pct || 0) * 1000) / 10
@@ -30,6 +39,7 @@ async function load() {
   backups.value = await http.get('/backup/list')
   components.value = await http.get('/system/components')
   info.value = await http.get('/system/info')
+  await loadUpdateStatus()
 }
 
 async function save() {
@@ -62,6 +72,8 @@ async function save() {
       bundle_merge_suggest_enabled: s.value.bundle.merge_suggest_enabled,
       bundle_merge_amount_tolerance: s.value.bundle.amount_tolerance_pct / 100,
       bundle_merge_date_window_days: s.value.bundle.date_window_days,
+      update_check_enabled: !!s.value.update?.enabled,
+      update_check_url: (s.value.update?.custom_url || '').trim(),
       host: s.value.host,
     }
     try {
@@ -420,6 +432,36 @@ onActivated(load)
         <div class="hint" style="margin-top: 10px">
           DocFlow 完全本地运行：文档不出机器；AI 仅在你填写 Base URL 时才会调用外部接口。
         </div>
+        <el-card shadow="never" class="sub" style="margin-top: 14px">
+          <template #header>
+            <div class="row" style="justify-content: space-between">
+              <span><b>版本更新检测</b></span>
+              <div class="row">
+                <el-tag v-if="updateInfo?.has_update" type="warning" size="small">
+                  发现新版本 {{ updateInfo.tag || `v${updateInfo.latest_version}` }}
+                </el-tag>
+                <el-tag v-else-if="updateInfo?.ok" type="success" size="small">已是最新版本</el-tag>
+                <el-button size="small" :loading="checkingUpdate" @click="checkForUpdates({ force: true })">
+                  立即检查更新
+                </el-button>
+                <el-button v-if="updateInfo?.has_update" size="small" type="primary" plain
+                           @click="openDownload(updateInfo.recommended_asset?.download_url || updateInfo.release_url)">
+                  前往下载
+                </el-button>
+              </div>
+            </div>
+          </template>
+          <el-form label-position="top" size="default">
+            <el-form-item label="启动时自动检查更新">
+              <el-switch v-model="s.update.enabled" />
+              <span class="hint" style="margin-left: 10px">仅检查 GitHub 官方发布的最新版本号，不上传任何本地数据（6 小时缓存，离线静默）。</span>
+            </el-form-item>
+            <el-form-item label="自定义更新源地址（可选）">
+              <el-input v-model="s.update.custom_url"
+                        placeholder="留空使用官方 GitHub Releases；支持 GitHub Releases API 或 release/latest.json 地址" />
+            </el-form-item>
+          </el-form>
+        </el-card>
       </el-tab-pane>
     </el-tabs>
 

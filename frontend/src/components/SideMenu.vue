@@ -35,7 +35,7 @@ const GROUPS = [
     caption: '设置',
     items: [
       { path: '/settings', label: '设置', icon: Setting },
-      { path: '/about', label: '关于与授权', icon: InfoFilled },
+      { path: '/about', label: '关于与授权', icon: InfoFilled, badge: 'update' },
     ],
   },
 ]

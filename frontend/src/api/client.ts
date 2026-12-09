@@ -82,6 +82,16 @@ export const desktop = {
     if (!r?.ok && r?.error) ElMessage.warning(r.error)
     return !!r?.ok
   },
+  async openExternal(url: string): Promise<boolean> {
+    if (!url) return false
+    if (this.api?.open_external) {
+      const r = await this.api.open_external(url)
+      if (!r?.ok && r?.error) ElMessage.warning(r.error)
+      return !!r?.ok
+    }
+    window.open(url, '_blank', 'noopener,noreferrer')
+    return true
+  },
   async quit(): Promise<void> {
     await this.api?.quit?.()
   },

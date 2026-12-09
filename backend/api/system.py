@@ -15,7 +15,8 @@ from sqlalchemy.orm import Session
 
 from backend.config import runtime_info, settings
 from backend.database import get_db
-from backend.services import brand, brand_guard, email_ingest, selfcheck, watcher
+from backend.schemas import UpdateIgnoreRequest
+from backend.services import brand, brand_guard, email_ingest, selfcheck, updater, watcher
 from backend.services.pipeline import pipeline
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -110,3 +111,21 @@ def components(db: Session = Depends(get_db)):
                         "total": job.total, "failed": job.failed, "message": (job.message or "")[:120]}
                        if job else None),
     }
+
+
+@router.get("/update")
+def update_status():
+    """读取最近一次版本更新检测状态（不主动联网）。"""
+    return updater.get_status()
+
+
+@router.post("/update/check")
+def update_check(force: bool = True):
+    """检查新版本；force=false 时遵循自动检测开关与 6 小时缓存。"""
+    return updater.check_for_updates(force=force)
+
+
+@router.post("/update/ignore")
+def update_ignore(req: UpdateIgnoreRequest):
+    """忽略或取消忽略指定版本的更新提醒。"""
+    return updater.set_ignored_version(req.version)
