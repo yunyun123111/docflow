@@ -166,7 +166,51 @@ def test_ignore_and_unignore_version(monkeypatch):
     assert restored["should_notify"] is True
 
 
-# ---------------- 网络异常与容错 ----------------
+# ---------------- 网络异常与限流回退 ----------------
+def test_github_api_rate_limit_falls_back_to_web_and_atom(monkeypatch):
+    monkeypatch.setattr(config, "VERSION", "2.5.1")
+
+    def fake_get(url, **kwargs):
+        req = httpx.Request("GET", url)
+        if "api.github.com" in url:
+            return httpx.Response(403, json={"message": "API rate limit exceeded"}, request=req)
+        if url.endswith("/releases/latest"):
+            return httpx.Response(
+                302,
+                headers={"Location": "https://github.com/yunyun123111/docflow/releases/tag/v2.6.0"},
+                request=req,
+            )
+        if url.endswith("/releases.atom"):
+            xml = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v2.6.0</id>
+    <updated>2026-12-10T03:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/yunyun123111/docflow/releases/tag/v2.6.0"/>
+    <title>DocFlow v2.6.0</title>
+    <content type="html">&lt;p&gt;无 API 限流回退成功&lt;/p&gt;</content>
+  </entry>
+</feed>"""
+            return httpx.Response(200, text=xml, request=req)
+        if "/releases/expanded_assets/" in url:
+            html = """<ul><li>
+<a href="/yunyun123111/docflow/releases/download/v2.6.0/DocFlow-Desktop-v2.6.0.zip">DocFlow-Desktop-v2.6.0.zip</a>
+<span>sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789</span>
+<span>185 MB</span>
+</li></ul>"""
+            return httpx.Response(200, text=html, request=req)
+        return httpx.Response(404, request=req)
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    res = updater.check_for_updates(force=True)
+    assert res["ok"] is True
+    assert res["has_update"] is True
+    assert res["latest_version"] == "2.6.0"
+    assert res["release_notes"] == "无 API 限流回退成功"
+    assert res["recommended_asset"]["name"] == "DocFlow-Desktop-v2.6.0.zip"
+    assert res["recommended_asset"]["sha256"] == "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+
+
 @pytest.mark.parametrize(
     ("exc", "status_code", "expected_fragment"),
     [
@@ -177,6 +221,7 @@ def test_ignore_and_unignore_version(monkeypatch):
     ],
 )
 def test_network_failures_degrade_gracefully(monkeypatch, exc, status_code, expected_fragment):
+    monkeypatch.setattr(config.settings, "UPDATE_CHECK_URL", "https://mirror.example.com/latest.json")
     monkeypatch.setattr(httpx, "get", _fake_resp(status_code=status_code, json_data={}, exc=exc))
     res = updater.check_for_updates(force=True)
     assert res["ok"] is False

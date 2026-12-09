@@ -12,13 +12,16 @@
 """
 from __future__ import annotations
 
+import html as html_lib
 import json
 import re
 import threading
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -328,6 +331,148 @@ def get_status() -> dict[str, Any]:
         return _idle_result(state)
 
 
+def _parse_size_label(text: str) -> int:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(Bytes|KB|MB|GB|KiB|MiB|GiB)\b", text, re.I)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    mult = {
+        "bytes": 1,
+        "kb": 1024,
+        "kib": 1024,
+        "mb": 1024**2,
+        "mib": 1024**2,
+        "gb": 1024**3,
+        "gib": 1024**3,
+    }.get(unit, 1)
+    return int(val * mult)
+
+
+def _html_to_text(raw: str) -> str:
+    if not raw:
+        return ""
+    text = re.sub(r"<\s*br\s*/?>", "\n", raw, flags=re.I)
+    text = re.sub(r"</\s*(p|div|li|h[1-6]|tr)\s*>", "\n", text, flags=re.I)
+    text = re.sub(r"<\s*li[^>]*>", "• ", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html_lib.unescape(text)
+    lines = [ln.rstrip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def _parse_releases_atom(xml_text: str, tag: str) -> dict[str, str]:
+    """从 GitHub releases.atom 提取发布标题、时间与说明（无 API 限流）。"""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return {}
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    for entry in root.findall("a:entry", ns):
+        link_el = entry.find("a:link", ns)
+        href = (link_el.attrib.get("href", "") if link_el is not None else "")
+        entry_id = entry.findtext("a:id", "", ns)
+        if not (href.endswith(f"/tag/{tag}") or entry_id.endswith(f"/{tag}")):
+            continue
+        title = (entry.findtext("a:title", "", ns) or "").strip()
+        updated = (entry.findtext("a:updated", "", ns) or "").strip()
+        content = _html_to_text(entry.findtext("a:content", "", ns) or "")
+        return {"release_name": title, "published_at": updated, "release_notes": content}
+    return {}
+
+
+def _parse_expanded_assets(html_text: str, owner_repo: str, tag: str) -> list[dict[str, Any]]:
+    """从 GitHub expanded_assets 片段提取安装包下载链接与校验摘要。"""
+    assets: list[dict[str, Any]] = []
+    prefix = f"/{owner_repo}/releases/download/{tag}/"
+    for block in re.findall(r"<li\b[^>]*>.*?</li>", html_text, re.S | re.I):
+        m_href = re.search(r'href="([^"]*?/releases/download/[^"]+)"', block)
+        if not m_href:
+            continue
+        rel_href = html_lib.unescape(m_href.group(1))
+        if prefix.lower() not in rel_href.lower():
+            continue
+        dl = rel_href if rel_href.startswith("http") else f"https://github.com{rel_href}"
+        name = rel_href.rsplit("/", 1)[-1]
+        m_sha = re.search(r"sha256:([0-9a-f]{64})", block, re.I)
+        assets.append({
+            "name": name,
+            "size": _parse_size_label(block),
+            "download_url": dl,
+            "sha256": m_sha.group(1).lower() if m_sha else "",
+        })
+    return assets
+
+
+def _fetch_github_web_fallback(
+    owner_repo: str,
+    releases_url: str,
+    headers: dict[str, str],
+) -> dict[str, Any]:
+    """当 api.github.com 触发 403/429 频率限制时，改走无 API 限额的 GitHub 网页/Atom 通道。"""
+    web_headers = {**headers, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
+    latest_web = f"https://github.com/{owner_repo}/releases/latest"
+    r_head = httpx.get(
+        latest_web,
+        timeout=REQUEST_TIMEOUT_SECONDS,
+        follow_redirects=False,
+        headers=web_headers,
+    )
+    loc = ""
+    if r_head.status_code in (301, 302, 303, 307, 308):
+        loc = str(r_head.headers.get("location") or "")
+    elif r_head.status_code == 200:
+        loc = str(r_head.url)
+    else:
+        r_head.raise_for_status()
+
+    m_tag = re.search(r"/releases/tag/([^/?#]+)", loc)
+    if not m_tag:
+        raise ValueError("未找到已发布的版本标签")
+    tag = m_tag.group(1).strip()
+    latest_ver = normalize_version(tag)
+    parse_version(latest_ver)
+
+    meta: dict[str, str] = {}
+    try:
+        r_atom = httpx.get(
+            f"https://github.com/{owner_repo}/releases.atom",
+            timeout=5.0,
+            follow_redirects=True,
+            headers=web_headers,
+        )
+        if r_atom.status_code == 200:
+            meta = _parse_releases_atom(r_atom.text, tag)
+    except Exception:  # noqa: BLE001
+        pass
+
+    assets: list[dict[str, Any]] = []
+    try:
+        r_assets = httpx.get(
+            f"https://github.com/{owner_repo}/releases/expanded_assets/{quote(tag, safe='')}",
+            timeout=5.0,
+            follow_redirects=True,
+            headers=web_headers,
+        )
+        if r_assets.status_code == 200:
+            assets = _parse_expanded_assets(r_assets.text, owner_repo, tag)
+    except Exception:  # noqa: BLE001
+        pass
+
+    tag_url = loc if loc.startswith("http") else f"https://github.com{loc}"
+    return {
+        "latest_version": latest_ver,
+        "tag": tag,
+        "release_name": meta.get("release_name") or f"DocFlow {tag}",
+        "release_notes": meta.get("release_notes") or "",
+        "published_at": meta.get("published_at") or "",
+        "prerelease": False,
+        "release_url": tag_url or releases_url,
+        "assets": assets,
+        "recommended_asset": _pick_recommended_asset(assets),
+    }
+
+
 def _friendly_http_error(exc: Exception) -> str:
     if isinstance(exc, httpx.TimeoutException):
         return "连接更新服务器超时，可稍后重试或点击链接前往官网查看"
@@ -405,8 +550,17 @@ def check_for_updates(force: bool = False) -> dict[str, Any]:
             follow_redirects=True,
             headers=headers,
         )
-        resp.raise_for_status()
-        parsed = _parse_release_payload(resp.json(), releases_url)
+        m_api_repo = re.match(
+            r"^https://api\.github\.com/repos/([^/]+/[^/]+)/releases/latest$",
+            feed_url,
+            re.I,
+        )
+        if resp.status_code in (403, 429) and m_api_repo:
+            logger.info("GitHub API 返回 HTTP %s，自动切换无 API 限流发布页通道", resp.status_code)
+            parsed = _fetch_github_web_fallback(m_api_repo.group(1), releases_url, headers)
+        else:
+            resp.raise_for_status()
+            parsed = _parse_release_payload(resp.json(), releases_url)
         raw_result = {
             **parsed,
             "ok": True,
