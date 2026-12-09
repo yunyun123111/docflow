@@ -186,8 +186,12 @@ $gh = (Get-Command gh -ErrorAction SilentlyContinue).Source
 if ($gh) {
     & $gh auth status
     if ($LASTEXITCODE -ne 0) { throw "gh 未登录，先运行：gh auth login" }
-    $exists = & $gh release view $tag --repo $Repo 2>$null
-    if ($LASTEXITCODE -eq 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $null = & $gh release view $tag --repo $Repo 2>&1
+    $relExists = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = $prevEap
+    if ($relExists) {
         Write-Host "    Release $tag 已存在，更新资产…" -ForegroundColor Yellow
         & $gh release upload $tag $zip --clobber --repo $Repo
         & $gh release edit $tag --notes $Notes --repo $Repo
