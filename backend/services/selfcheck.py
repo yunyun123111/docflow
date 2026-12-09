@@ -475,6 +475,7 @@ def _repair_inner(action: str) -> dict:
 # ---- 快速状态缓存：顶栏徽标每 60s 拉一次，避免频繁做重检查 ----
 _status_cache: dict = {"ts": 0.0, "data": None}
 _status_lock = threading.Lock()
+_compute_lock = threading.Lock()
 STATUS_TTL = 60.0
 
 
@@ -490,10 +491,16 @@ def quick_status() -> dict:
         cached = _status_cache["data"]
         if cached and now - _status_cache["ts"] < STATUS_TTL:
             return cached
-    data = _summarize(run_checks(quick=True))
-    with _status_lock:
-        _status_cache.update(ts=time.time(), data=data)
-    return data
+    with _compute_lock:
+        now = time.time()
+        with _status_lock:
+            cached = _status_cache["data"]
+            if cached and now - _status_cache["ts"] < STATUS_TTL:
+                return cached
+        data = _summarize(run_checks(quick=True))
+        with _status_lock:
+            _status_cache.update(ts=time.time(), data=data)
+        return data
 
 
 def _summarize(result: dict) -> dict:

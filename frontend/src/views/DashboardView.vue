@@ -193,8 +193,10 @@ function onResume() {
 function onTheme() { drawTrend(); drawConf() }
 
 let ro: ResizeObserver | null = null
+let skipFirstActivate = false
 
 onMounted(() => {
+  skipFirstActivate = true
   ensureCharts()
   load()
   window.addEventListener('resize', resize)
@@ -216,7 +218,15 @@ onBeforeUnmount(() => {
   trendChart.value = undefined
   confChart.value = undefined
 })
-onActivated(() => { load(); resize() })
+onActivated(() => {
+  if (skipFirstActivate) {
+    skipFirstActivate = false
+    resize()
+    return
+  }
+  load()
+  resize()
+})
 watch(bp, () => setTimeout(resize, 60))
 
 function openDoc(d: any) {

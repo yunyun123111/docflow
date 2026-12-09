@@ -77,11 +77,11 @@ class Log:
             pass
 
 
-def free_port(preferred: int = 0) -> int:
+def free_port(preferred: int = 0, host: str = "127.0.0.1") -> int:
     raw = os.environ.get("DOCFLOW_PORT", "").strip()
     if raw.isdigit() and 0 < int(raw) < 65536:
         return int(raw)
-    if preferred and not port_busy("127.0.0.1", preferred):
+    if preferred and not port_busy(host, preferred):
         return preferred
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -89,8 +89,21 @@ def free_port(preferred: int = 0) -> int:
 
 
 def port_busy(host: str, port: int) -> bool:
+    """判断端口是否被占用。本机地址优先 bind 瞬时探测，避免 connect_ex 空等超时。"""
+    if host in ("127.0.0.1", "localhost", "0.0.0.0", ""):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except OSError:
+                    pass
+            try:
+                s.bind(("0.0.0.0", port))
+                return False
+            except OSError:
+                return True
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.6)
+        s.settimeout(0.15)
         return s.connect_ex((host, port)) == 0
 
 
@@ -173,23 +186,28 @@ class InstanceLock:
             pass
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def wait_ready(url: str, timeout: float = 90.0, log: Log | None = None) -> bool:
-    """等服务端口可用：/api/system/health 返回 <500 即认为就绪（404 也算端口通了）。"""
-    deadline = time.time() + timeout
+    """等服务端口可用：绕过系统代理短超时探测，/api/system/health 返回 <500 即认为就绪。"""
+    started = time.time()
+    deadline = started + timeout
     told = False
+    target = url.rstrip("/") + "/api/system/health"
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(url.rstrip("/") + "/api/system/health", timeout=1.5) as r:
+            with _NO_PROXY_OPENER.open(target, timeout=0.25) as r:
                 if r.status < 500:
                     return True
         except urllib.error.HTTPError as e:
             if e.code < 500:
                 return True
         except Exception as e:
-            if not told and log:
+            if not told and log and (time.time() - started) > 2.0:
                 log(f"等待服务就绪：{type(e).__name__}: {str(e)[:80]}")
                 told = True
-        time.sleep(0.25)
+        time.sleep(0.08)
     return False
 
 
@@ -397,6 +415,82 @@ def _brand_block_dialog(msg: dict) -> None:
             pass
 
 
+def _focus_process_window(target_pid: int) -> bool:
+    """将已有 DocFlow 桌面窗口恢复并置前（Windows）。找不到可见窗口时返回 False。"""
+    if os.name != "nt" or target_pid <= 0:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        matched: list[int] = []
+
+        def _cb(hwnd, _lparam):
+            pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == target_pid and user32.IsWindowVisible(hwnd):
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length > 0:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    if "DocFlow" in buf.value:
+                        matched.append(hwnd)
+                        return False
+            return True
+
+        user32.EnumWindows(enum_proc(_cb), 0)
+        if not matched:
+            return False
+        hwnd = matched[0]
+        try:
+            user32.AllowSetForegroundWindow(target_pid)
+        except Exception:  # noqa: BLE001
+            pass
+        SW_RESTORE = 9
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _handle_existing_instance(existing: dict, lock: InstanceLock, log: Log) -> bool:
+    """处理已有运行中实例。返回 True 表示已接管并应退出当前进程，False 表示旧实例已结束可继续启动。"""
+    existing_pid = int(existing.get("pid") or 0)
+    url = f"http://127.0.0.1:{existing['port']}"
+    if _focus_process_window(existing_pid):
+        log(f"已有实例在运行（pid={existing_pid}）：已唤醒原生窗口")
+        return True
+    log(f"已有实例在运行（pid={existing_pid}）：{url}")
+    # 若旧实例刚启动尚未画出窗口，短暂等待后再尝试唤醒窗口
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        if _focus_process_window(existing_pid):
+            log(f"已唤醒现有原生窗口（pid={existing_pid}）")
+            return True
+        if not pid_alive(existing_pid):
+            lock.path.unlink(missing_ok=True)
+            log("上一实例已退出，继续启动新窗口")
+            return False
+        time.sleep(0.15)
+    if wait_ready(url, 5.0, log):
+        if _focus_process_window(existing_pid):
+            return True
+        log("未找到可见原生窗口（可能处于后台服务/浏览器模式），改为在浏览器打开")
+        webbrowser.open(url)
+        return True
+    # 服务端口不可达：若旧进程仍在关停中则稍候，已退出就接管启动
+    wait_exit = time.time() + 3.0
+    while time.time() < wait_exit and pid_alive(existing_pid):
+        time.sleep(0.15)
+    if not pid_alive(existing_pid):
+        lock.path.unlink(missing_ok=True)
+        log("上一实例已关闭，继续启动新窗口")
+        return False
+    log(f"已有实例（pid={existing_pid}）服务未响应，未打开空白浏览器页面")
+    return True
+
+
 def main(argv: list[str]) -> int:
     host, port, lan, no_window = resolve_startup(argv)
     from backend.config import BASE_DIR
@@ -422,21 +516,17 @@ def main(argv: list[str]) -> int:
 
     lock = InstanceLock(BASE_DIR / ".desktop.lock", log)
     if existing := lock.existing():
-        url = f"http://127.0.0.1:{existing['port']}"
-        log(f"已有实例在运行（pid={existing.get('pid')}）：{url}，直接打开")
-        wait_ready(url, 20, log)
-        webbrowser.open(url)
-        return 0
+        if _handle_existing_instance(existing, lock, log):
+            return 0
 
-    port = free_port(port or (8756 if not lan else 8000))
-    if port_busy(host, port):
-        log(f"端口 {host}:{port} 被占用，改用随机端口")
-        port = free_port()
+    port = free_port(port or (8756 if not lan else 8000), host=host)
     lock.acquire(port)
     url = f"http://127.0.0.1:{port}"
     try:
         ensure_lan_password(lan, log)
         server = Server(host, port, log)
+        if not no_window and shell_mode(log) == "webview":
+            return run_window(url, log, server, defer_start=True, on_close=lock.release)
         server.start()
         if not wait_ready(url, 90, log):
             log("服务 90 秒内未就绪，请把上面的日志贴出来排查")
@@ -450,7 +540,7 @@ def main(argv: list[str]) -> int:
             while server.thread and server.thread.is_alive():
                 time.sleep(1)
             return 0
-        return run_window(url, log, server)
+        return run_window(url, log, server, on_close=lock.release)
     except KeyboardInterrupt:
         log("已中断，正在退出")
         return 0
@@ -513,16 +603,31 @@ def _write_window_state(log: Log, **fields) -> None:
 def shell_mode(log: Log) -> str:
     """本次用原生窗口还是浏览器界面。
 
-    DOCFLOW_SHELL=webview|browser 强制指定；否则只要上一次窗口卡死/从未加载完成，
-    本次直接进浏览器界面，避免用户反复对着一个“无响应”的窗口。
+    DOCFLOW_SHELL=webview|browser 强制指定；否则若上一次窗口卡死/未加载完成，
+    本次先回退浏览器界面保证可用，但单次偶发失败会在本次回退后自动复位（fails < 2），
+    版本升级后也会自动重新尝试原生窗口，避免永久卡在浏览器模式。
     """
     forced = os.environ.get("DOCFLOW_SHELL", "").strip().lower()
     if forced in ("webview", "browser"):
         return forced
     state = _read_window_state(log)
+    from backend.config import VERSION
+
+    recorded_ver = state.get("version")
+    if recorded_ver and recorded_ver != VERSION:
+        _write_window_state(log, pending=False, blocked=False, fails=0, version=VERSION, reason="版本更新复位")
+        return "webview"
     if state.get("blocked") or state.get("pending"):
-        log(f"上次原生窗口异常（{state.get('reason') or '未加载完成就退出'}），本次直接使用浏览器界面")
-        log(f"想重试原生窗口：删除数据目录下的 {WINDOW_STATE}，或设 DOCFLOW_SHELL=webview")
+        fails = int(state.get("fails") or 0)
+        if not state.get("blocked") and state.get("pending"):
+            fails += 1
+        log(f"上次原生窗口异常（{state.get('reason') or '未加载完成就退出'}），本次先使用浏览器界面")
+        if fails < 2:
+            # 偶发卡顿/强杀只退回一次，下次启动自动重新尝试原生窗口
+            _write_window_state(log, pending=False, blocked=False, fails=fails, version=VERSION)
+        else:
+            log(f"连续 {fails} 次原生窗口异常，已保持浏览器模式；"
+                f"想重试原生窗口：删除数据目录下的 {WINDOW_STATE}，或设 DOCFLOW_SHELL=webview")
         return "browser"
     return "webview"
 
@@ -533,6 +638,15 @@ def browser_mode(url: str, log: Log, server: Server) -> int:
     while server.thread and server.thread.is_alive():
         time.sleep(1)
     return 0
+
+
+def _record_window_failure(log: Log, reason: str) -> None:
+    from backend.config import VERSION
+
+    prev = _read_window_state(log)
+    fails = int(prev.get("fails") or 0) + 1
+    _write_window_state(log, pending=False, blocked=True, fails=fails,
+                        version=VERSION, reason=reason)
 
 
 def watch_window_ready(ready: threading.Event, closed: threading.Event, log: Log, url: str,
@@ -549,7 +663,7 @@ def watch_window_ready(ready: threading.Event, closed: threading.Event, log: Log
     log(f"原生窗口 {int(timeout)} 秒内没有响应，已切换到浏览器界面：{url}")
     log("若窗口反复无响应：更新显卡驱动与「Microsoft Edge WebView2 运行时」，"
         f"或删除数据目录下的 {WINDOW_STATE} 后重试")
-    _write_window_state(log, pending=False, blocked=True, reason=f"{int(timeout)} 秒未加载完成")
+    _record_window_failure(log, f"{int(timeout)} 秒未加载完成")
     try:
         webbrowser.open(url)
     except Exception:  # noqa: BLE001
@@ -557,16 +671,109 @@ def watch_window_ready(ready: threading.Event, closed: threading.Event, log: Log
     return False
 
 
-def run_window(url: str, log: Log, server: Server) -> int:
+SPLASH_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DocFlow · 启动中</title>
+<style>
+  :root{--bg:#e9eaf2;--card:#ffffff;--ink:#16211c;--muted:#64748b;--accent:#3eb75a;--track:#dde3ee}
+  @media (prefers-color-scheme:dark){
+    :root{--bg:#101419;--card:#171d25;--ink:#e9eff0;--muted:#8a95a6;--accent:#46c46a;--track:#232c37}
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);
+    font:14px/1.6 "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;overflow:hidden}
+  .wrap{height:100%;display:grid;place-items:center;padding:24px}
+  .panel{width:min(380px,90vw);padding:34px 30px 30px;border-radius:24px;background:var(--card);
+    box-shadow:0 22px 48px -28px rgba(15,23,42,.35);text-align:center;
+    animation:pop .32s cubic-bezier(.2,.8,.2,1) both}
+  .logo{width:72px;height:72px;margin:0 auto 16px;animation:float 2.4s ease-in-out infinite}
+  .title{margin:0;font-size:21px;font-weight:700;letter-spacing:.3px}
+  .title small{font-weight:500;font-size:13px;color:var(--muted);margin-left:4px}
+  .sub{margin:4px 0 22px;font-size:12.5px;color:var(--muted)}
+  .bar{height:5px;border-radius:999px;background:var(--track);overflow:hidden;position:relative}
+  .bar::after{content:"";position:absolute;inset:0;width:42%;border-radius:999px;
+    background:linear-gradient(90deg,#0E7490,var(--accent));
+    animation:slide 1.25s ease-in-out infinite}
+  .status{margin:14px 0 0;font-size:12.5px;color:var(--muted);min-height:20px}
+  @keyframes pop{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
+  @keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-4px)}}
+  @keyframes slide{0%{transform:translateX(-110%)}100%{transform:translateX(260%)}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="panel">
+    <svg class="logo" viewBox="0 0 64 64" aria-hidden="true">
+      <rect x="2.5" y="2.5" width="59" height="59" rx="11.25" fill="#1F2937"/>
+      <rect x="9.375" y="15.625" width="20" height="5.625" rx="2.5" fill="#0E7490"/>
+      <rect x="9.375" y="18.75" width="45.625" height="33.75" rx="3.75" fill="#0E7490"/>
+      <path d="M19.375 22.5 23.125 18.75 47.5 18.75 47.5 46.25 19.375 46.25Z" fill="#E2E8F0"/>
+      <g fill="#0E7490" fill-opacity=".75">
+        <rect x="22.5" y="28.125" width="18.75" height="2.125" rx="1.06"/>
+        <rect x="22.5" y="33.125" width="18.75" height="2.125" rx="1.06"/>
+        <rect x="22.5" y="38.125" width="18.75" height="2.125" rx="1.06"/>
+        <rect x="22.5" y="43.125" width="11.25" height="2.125" rx="1.06"/>
+      </g>
+      <path d="M15.625 24.375 19.375 20.625 43.75 20.625 43.75 48.125 15.625 48.125Z" fill="#F8FAFC"/>
+      <g fill="#0E7490" fill-opacity=".75">
+        <rect x="18.75" y="30" width="18.75" height="2.125" rx="1.06"/>
+        <rect x="18.75" y="35" width="18.75" height="2.125" rx="1.06"/>
+        <rect x="18.75" y="40" width="18.75" height="2.125" rx="1.06"/>
+        <rect x="18.75" y="45" width="11.25" height="2.125" rx="1.06"/>
+      </g>
+      <circle cx="48.125" cy="46.875" r="8.125" fill="#22D3EE"/>
+      <g transform="rotate(-45 48.125 46.875)" fill="#1F2937">
+        <rect x="43.6" y="45.75" width="7.4" height="2.25" rx="1.1"/>
+        <path d="M49.6 42.9 54.2 46.875 49.6 50.85Z"/>
+      </g>
+    </svg>
+    <h1 class="title">DocFlow <small>文流</small></h1>
+    <p class="sub">本地优先的智能文档整理</p>
+    <div class="bar" aria-hidden="true"></div>
+    <p class="status" id="df-status">正在打开工作台…</p>
+  </div>
+</div>
+</body>
+</html>
+"""
+
+
+def _set_splash_status(window: Any, text: str) -> None:
+    try:
+        window.evaluate_js(
+            f"var e=document.getElementById('df-status');if(e)e.textContent={json.dumps(text)};"
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _start_server_then_browser(url: str, log: Log, server: Server) -> int:
+    server.start()
+    if not wait_ready(url, 90, log):
+        log("服务 90 秒内未就绪，请把上面的日志贴出来排查")
+        server.stop()
+        return 1
+    from urllib.parse import urlparse
+
+    p = urlparse(url).port or server.port
+    log(f"本机访问 {url} · 局域网 http://{local_ip()}:{p}")
+    return browser_mode(url, log, server)
+
+
+def run_window(url: str, log: Log, server: Server, defer_start: bool = False,
+               on_close: Any = None) -> int:
     if shell_mode(log) == "browser":
-        return browser_mode(url, log, server)
+        return _start_server_then_browser(url, log, server) if defer_start else browser_mode(url, log, server)
     bridge = Bridge(log)
     os.environ["DOCFLOW_DESKTOP"] = "1"
     try:
         import webview
     except Exception as e:  # noqa: BLE001
         log(f"未安装 pywebview，回退浏览器模式：{e}")
-        return browser_mode(url, log, server)
+        return _start_server_then_browser(url, log, server) if defer_start else browser_mode(url, log, server)
     try:
         webview.settings["ALLOW_DOWNLOADS"] = True
     except Exception:  # noqa: BLE001
@@ -574,9 +781,18 @@ def run_window(url: str, log: Log, server: Server) -> int:
     apply_webview_flags()
     ready = threading.Event()
     closed = threading.Event()
+    navigated = threading.Event()
+    splash_ready = threading.Event()
+    if not defer_start:
+        navigated.set()
 
     def _on_loaded() -> None:
-        _write_window_state(log, pending=False, blocked=False)
+        if defer_start and not navigated.is_set():
+            splash_ready.set()
+            return
+        from backend.config import VERSION
+
+        _write_window_state(log, pending=False, blocked=False, fails=0, version=VERSION)
         if not ready.is_set():
             log("原生窗口已就绪")
         ready.set()
@@ -585,9 +801,17 @@ def run_window(url: str, log: Log, server: Server) -> int:
         # 不传 js_api：改用 window.expose() 精确登记这几个方法。
         # js_api 会触发 pywebview 对桥接对象的递归反射（见 Bridge._win 注释），
         # 一旦桥接对象能碰到 Window/native，就会把窗口拖进 COM 死锁 —— 窗口“无响应”。
-        window = webview.create_window(
-            WINDOW_TITLE, url, width=1440, height=900, min_size=(1000, 700), text_select=True,
-        )
+        create_kwargs: dict[str, Any] = {
+            "width": 1440,
+            "height": 900,
+            "min_size": (1000, 700),
+            "text_select": True,
+        }
+        if defer_start:
+            create_kwargs["html"] = SPLASH_HTML
+        else:
+            create_kwargs["url"] = url
+        window = webview.create_window(WINDOW_TITLE, **create_kwargs)
         window.expose(bridge.info, bridge.pick_directory, bridge.reveal_document,
                       bridge.open_document, bridge.open_external, bridge.quit)
         window.events.loaded += _on_loaded
@@ -596,21 +820,59 @@ def run_window(url: str, log: Log, server: Server) -> int:
     except Exception as e:  # noqa: BLE001
         log(f"窗口创建失败，回退浏览器模式：{e}")
         log(traceback.format_exc())
-        _write_window_state(log, pending=False, blocked=True, reason="窗口创建失败")
-        return browser_mode(url, log, server)
-    threading.Thread(target=watch_window_ready, args=(ready, closed, log, url),
-                     name="window-watch", daemon=True).start()
+        _record_window_failure(log, "窗口创建失败")
+        return _start_server_then_browser(url, log, server) if defer_start else browser_mode(url, log, server)
+
+    if defer_start:
+        def _bootstrap() -> None:
+            server.start()
+            if splash_ready.is_set():
+                _set_splash_status(window, "正在等待服务就绪…")
+            if not wait_ready(url, 90, log):
+                log("服务 90 秒内未就绪，请把上面的日志贴出来排查")
+                log(f"排障可手动执行：{sys.executable} --serve --port {server.port}")
+                if splash_ready.is_set():
+                    _set_splash_status(window, "服务启动超时，请关闭窗口后查看 logs/desktop.log")
+                server.stop()
+                return
+            if closed.is_set():
+                return
+            log(f"本机访问 {url} · 局域网 http://{local_ip()}:{server.port}")
+            if splash_ready.is_set():
+                _set_splash_status(window, "服务已就绪，正在进入工作台…")
+            navigated.set()
+            threading.Thread(target=watch_window_ready, args=(ready, closed, log, url),
+                             name="window-watch", daemon=True).start()
+            try:
+                window.load_url(url)
+            except Exception as exc:  # noqa: BLE001
+                log(f"切换工作台地址失败：{exc}")
+
+        threading.Thread(target=_bootstrap, name="desktop-bootstrap", daemon=True).start()
+    else:
+        threading.Thread(target=watch_window_ready, args=(ready, closed, log, url),
+                         name="window-watch", daemon=True).start()
+
     try:
         webview.start(debug=os.environ.get("DOCFLOW_DEBUG") == "1")
     except Exception as e:  # noqa: BLE001
         log(f"原生窗口启动异常，回退浏览器模式：{e}")
         log(traceback.format_exc())
         closed.set()
-        _write_window_state(log, pending=False, blocked=True, reason="窗口启动异常")
+        _record_window_failure(log, "窗口启动异常")
+        if defer_start and not server.thread:
+            return _start_server_then_browser(url, log, server)
         return browser_mode(url, log, server)
     closed.set()
+    if on_close:
+        try:
+            on_close()
+        except Exception:  # noqa: BLE001
+            pass
     if ready.is_set():
-        _write_window_state(log, pending=False, blocked=False)
+        from backend.config import VERSION
+
+        _write_window_state(log, pending=False, blocked=False, fails=0, version=VERSION)
     else:
         # 窗口没加载就被正常关掉了（例如手快误关）：只清 pending，不判定为卡死。
         # 真正需要警惕的是 pending 残留 —— 那说明进程是在窗口卡死时被强杀的。

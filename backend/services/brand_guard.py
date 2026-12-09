@@ -442,6 +442,14 @@ def enforce() -> dict:
     return data
 
 
+def ensure_enforced() -> dict:
+    """若本进程尚未执行过校验则执行 enforce()，否则直接复用缓存结果。"""
+    with _LOCK:
+        if _report_cache is not None:
+            return dict(_report_cache)
+    return enforce()
+
+
 def blocked() -> tuple[bool, str]:
     with _LOCK:
         if not _blocked:

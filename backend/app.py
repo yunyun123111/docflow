@@ -89,7 +89,7 @@ _auth = [Depends(require_access)]
 
 # 启动即校验署名封印。被改名换皮的包不会静默崩溃（随机 traceback 只会让正版
 # 用户以为程序坏了），而是在每个入口上给出「这份包被动过，官方是免费的」说明。
-brand_guard.enforce()
+brand_guard.ensure_enforced()
 # 校验失败时唯一还放行的接口：界面要靠它渲染自检详情
 _INTEGRITY_PATH = "/api/system/integrity"
 

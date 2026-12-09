@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { InfoFilled, Moon, Search, Sunny } from '@element-plus/icons-vue'
+import { Close, InfoFilled, Moon, Search, Sunny } from '@element-plus/icons-vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import http, { TOKEN_KEY, desktop } from './api/client'
@@ -27,6 +27,11 @@ const status = ref<any>(null)
 const info = ref<any>(null)
 const dark = ref(document.documentElement.classList.contains('dark'))
 const helpOpen = ref(false)
+const HELP_CARD_HIDDEN_KEY = 'docflow_help_card_hidden'
+const helpCardHidden = ref(false)
+try {
+  helpCardHidden.value = localStorage.getItem(HELP_CARD_HIDDEN_KEY) === '1'
+} catch { /* 忽略 */ }
 const statusOpen = ref(false)
 const search = ref('')
 const searchEl = ref<HTMLInputElement>()
@@ -96,6 +101,13 @@ async function refreshAll() {
   try { info.value = await http.get('/system/info') } catch { /* 忽略 */ }
 }
 
+function dismissHelpCard() {
+  helpCardHidden.value = true
+  try {
+    localStorage.setItem(HELP_CARD_HIDDEN_KEY, '1')
+  } catch { /* 忽略 */ }
+}
+
 function toggleTheme() {
   dark.value = !dark.value
   document.documentElement.classList.toggle('dark', dark.value)
@@ -154,8 +166,17 @@ onBeforeUnmount(() => {
         </div>
         <SideMenu :collapsed="collapsed" :badges="badges" />
         <div v-if="!collapsed" class="aside-foot">
-          <div class="help-card">
+          <div v-if="!helpCardHidden" class="help-card">
             <span class="help-chip">?</span>
+            <button
+              type="button"
+              class="help-close"
+              title="关闭提示"
+              aria-label="关闭提示"
+              @click="dismissHelpCard"
+            >
+              <el-icon :size="12"><Close /></el-icon>
+            </button>
             <div class="help-title">需要帮忙？</div>
             <div class="help-sub">快捷键、运行信息和配置自检都收在这里。</div>
             <button class="help-btn" @click="helpOpen = true">查看快捷键</button>
@@ -293,6 +314,12 @@ onBeforeUnmount(() => {
 .help-chip { position: absolute; top: -13px; left: 50%; transform: translateX(-50%); width: 26px; height: 26px;
   border-radius: 50%; background: var(--df-green); color: #fff; display: grid; place-items: center;
   font-size: 13px; font-weight: 700; box-shadow: 0 6px 14px -6px rgba(62, 183, 90, .9); }
+.help-close { position: absolute; top: 8px; right: 8px; width: 22px; height: 22px; border: none; padding: 0;
+  border-radius: 50%; background: rgba(28, 77, 43, .08); color: inherit; display: grid; place-items: center;
+  cursor: pointer; opacity: .72; transition: opacity .15s, background .15s; }
+.help-close:hover { opacity: 1; background: rgba(28, 77, 43, .16); }
+html.dark .help-close { background: rgba(255, 255, 255, .1); }
+html.dark .help-close:hover { background: rgba(255, 255, 255, .2); }
 .help-title { font-size: 13.5px; font-weight: 700; }
 .help-sub { font-size: 11.5px; line-height: 1.6; opacity: .78; margin: 3px 0 10px; }
 .help-btn { display: block; width: 100%; border: none; cursor: pointer; background: var(--df-surface);

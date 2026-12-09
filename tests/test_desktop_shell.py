@@ -81,16 +81,29 @@ class _FakeWindow:
         self.kwargs = kwargs
         self.events = _Events()
         self.exposed: list[str] = []
+        self.loaded_urls: list[str] = []
 
     def expose(self, *fns):
         self.exposed.extend(f.__name__ for f in fns)
+
+    def load_url(self, url):
+        self.loaded_urls.append(url)
+        self.events.loaded.fire()
+
+    def evaluate_js(self, script):
+        return None
 
 
 class _FakeServer:
     thread = None
 
-    def __init__(self):
+    def __init__(self, port: int = 9):
+        self.port = port
+        self.started = False
         self.stopped = False
+
+    def start(self):
+        self.started = True
 
     def stop(self):
         self.stopped = True
@@ -250,3 +263,119 @@ def test_pick_directory_without_window_or_on_cancel(monkeypatch):
     monkeypatch.setattr(bridge, "_win", lambda: _Win6(None))   # 用户按了取消
     r = bridge.pick_directory("选择目录", "")
     assert r == {"ok": True, "path": ""}
+
+
+def test_run_window_defer_start_shows_splash_then_loads_url(monkeypatch, tmp_path):
+    """先弹出内联启动动画页，后台服务就绪后再在同一窗口切到正式 URL。"""
+    import desktop_app
+
+    created: list[_FakeWindow] = []
+    mod = types.ModuleType("webview")
+    mod.settings = {}
+    mod.windows = []
+
+    def create_window(*args, **kwargs):
+        win = _FakeWindow(**kwargs)
+        created.append(win)
+        mod.windows.append(win)
+        return win
+
+    def start(*args, **kwargs):
+        win = created[0]
+        win.events.loaded.fire()                 # 先触发启动动画页自己的 loaded
+        for _ in range(100):
+            if win.loaded_urls:
+                break
+            threading.Event().wait(0.02)
+
+    mod.create_window = create_window
+    mod.start = start
+    monkeypatch.setitem(sys.modules, "webview", mod)
+    monkeypatch.setattr("desktop_app.apply_webview_flags", lambda: "")
+    monkeypatch.setattr("backend.config.BASE_DIR", tmp_path, raising=False)
+    monkeypatch.delenv("DOCFLOW_SHELL", raising=False)
+    monkeypatch.setattr(desktop_app, "wait_ready", lambda url, timeout=90, log=None: True)
+
+    server = _FakeServer(port=18888)
+    assert desktop_app.run_window("http://127.0.0.1:18888", desktop_app.Log(None),
+                                  server, defer_start=True) == 0
+    win = created[0]
+    assert win.kwargs["html"] == desktop_app.SPLASH_HTML
+    assert "url" not in win.kwargs
+    assert server.started is True
+    assert win.loaded_urls == ["http://127.0.0.1:18888"]
+    assert server.stopped is True
+    assert desktop_app._read_window_state(desktop_app.Log(None))["pending"] is False
+
+
+def test_port_busy_detects_bound_and_free_ports():
+    import socket
+
+    import desktop_app
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    s.listen(1)
+    port = s.getsockname()[1]
+    try:
+        assert desktop_app.port_busy("127.0.0.1", port) is True
+    finally:
+        s.close()
+    assert desktop_app.port_busy("127.0.0.1", port) is False
+
+
+def test_window_state_self_heals_after_single_failure(monkeypatch, tmp_path):
+    """单次超时/异常只退回浏览器一次，下次自动恢复原生窗口；连续两次才保持浏览器模式。"""
+    import desktop_app
+
+    monkeypatch.setattr("backend.config.BASE_DIR", tmp_path, raising=False)
+    monkeypatch.delenv("DOCFLOW_SHELL", raising=False)
+    log = desktop_app.Log(None)
+    monkeypatch.setattr(desktop_app.webbrowser, "open", lambda u: None)
+
+    # 第 1 次超时：下次退回浏览器，但自动复位，再下次恢复 webview
+    assert desktop_app.watch_window_ready(threading.Event(), threading.Event(), log,
+                                          "http://127.0.0.1:9", timeout=0.05) is False
+    assert desktop_app.shell_mode(log) == "browser"
+    assert desktop_app.shell_mode(log) == "webview"
+
+    # 第 2 次超时（累计 fails == 2）：持续留在浏览器模式
+    assert desktop_app.watch_window_ready(threading.Event(), threading.Event(), log,
+                                          "http://127.0.0.1:9", timeout=0.05) is False
+    assert desktop_app.shell_mode(log) == "browser"
+    assert desktop_app.shell_mode(log) == "browser"
+
+
+def test_existing_instance_focuses_window_without_opening_browser(monkeypatch, tmp_path):
+    """已有桌面窗口存活时，二次启动直接唤醒原生窗口，不再打开浏览器。"""
+    import desktop_app
+
+    log = desktop_app.Log(None)
+    lock = desktop_app.InstanceLock(tmp_path / ".lock", log)
+    lock.acquire(18756)
+    opened = []
+    focused = []
+    monkeypatch.setattr(desktop_app.webbrowser, "open", lambda u: opened.append(u))
+    monkeypatch.setattr(desktop_app, "_focus_process_window",
+                        lambda pid: focused.append(pid) or True)
+
+    assert desktop_app._handle_existing_instance(lock.read(), lock, log) is True
+    assert focused == [lock.read()["pid"]]
+    assert opened == []
+
+
+def test_existing_instance_recovers_when_old_process_just_exited(monkeypatch, tmp_path):
+    """旧实例刚在关停途中、很快退出并释放端口时，应清理锁并继续启动新窗口。"""
+    import desktop_app
+
+    log = desktop_app.Log(None)
+    lock = desktop_app.InstanceLock(tmp_path / ".lock", log)
+    lock.path.write_text('{"pid": 54321, "port": 18756}', encoding="utf-8")
+    opened = []
+    monkeypatch.setattr(desktop_app.webbrowser, "open", lambda u: opened.append(u))
+    monkeypatch.setattr(desktop_app, "_focus_process_window", lambda pid: False)
+    monkeypatch.setattr(desktop_app, "pid_alive", lambda pid: False)
+
+    assert desktop_app._handle_existing_instance(lock.read(), lock, log) is False
+    assert not lock.path.exists()
+    assert opened == []

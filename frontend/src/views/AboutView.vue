@@ -16,6 +16,8 @@ const brand = ref<any>(null)
 const license = ref<any>(null)
 const integrity = ref<any>(null)
 const loading = ref(false)
+const licenseDialog = ref(false)
+const licenseLoading = ref(false)
 const tab = ref('zh')
 
 /** 单个接口失败不该拖垮整页：授权校验区恰恰是最需要独立显示的部分。 */
@@ -72,6 +74,17 @@ async function copyFingerprint() {
     ElMessage.success(`已复制授权指纹 ${fp}`)
   } catch {
     ElMessage.info(`授权指纹：${fp}（请手动记录）`)
+  }
+}
+
+async function openLicense() {
+  licenseDialog.value = true
+  if (license.value) return
+  licenseLoading.value = true
+  try {
+    license.value = await getOr('/system/license')
+  } finally {
+    licenseLoading.value = false
   }
 }
 
@@ -159,6 +172,9 @@ onMounted(load)
         <el-descriptions-item label="本机安装时间">{{ brand?.install_created_at || '—' }}</el-descriptions-item>
         <el-descriptions-item label="许可证">
           <a :href="brand?.license_url" target="_blank" rel="noreferrer">{{ brand?.license_name }}</a>
+          <el-button link type="primary" size="small" class="license-link" @click="openLicense">
+            查看许可条款全文
+          </el-button>
         </el-descriptions-item>
         <el-descriptions-item label="必需声明">
           <span class="small">{{ brand?.required_notice }}</span>
@@ -171,17 +187,18 @@ onMounted(load)
       </p>
     </el-card>
 
-    <el-card shadow="never" class="mt">
-      <template #header><b>许可条款全文</b></template>
-      <el-tabs v-model="tab">
-        <el-tab-pane label="中文摘要" name="zh">
-          <pre class="license">{{ license?.zh_text || '未找到 LICENSE.zh.txt' }}</pre>
-        </el-tab-pane>
-        <el-tab-pane label="English (official)" name="en">
-          <pre class="license">{{ license?.text || '未找到 LICENSE 文件' }}</pre>
-        </el-tab-pane>
-      </el-tabs>
-    </el-card>
+    <el-dialog v-model="licenseDialog" title="许可条款全文" width="min(760px, 92vw)" top="6vh" destroy-on-close>
+      <div v-loading="licenseLoading">
+        <el-tabs v-model="tab">
+          <el-tab-pane label="中文摘要" name="zh">
+            <pre class="license">{{ license?.zh_text || '未找到 LICENSE.zh.txt' }}</pre>
+          </el-tab-pane>
+          <el-tab-pane label="English (official)" name="en">
+            <pre class="license">{{ license?.text || '未找到 LICENSE 文件' }}</pre>
+          </el-tab-pane>
+        </el-tabs>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
@@ -206,7 +223,8 @@ onMounted(load)
 .fp { font-size: 15px; font-weight: 600; letter-spacing: .5px; color: var(--df-green-deep); margin-right: 8px; }
 .hint { font-size: 12.5px; color: var(--el-text-color-secondary); line-height: 1.7; }
 .small { font-size: 12px; margin-left: 8px; }
-.license { max-height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+.license-link { margin-left: 12px; }
+.license { max-height: 60vh; overflow: auto; white-space: pre-wrap; word-break: break-word;
   font-size: 12.5px; line-height: 1.75; color: var(--df-ink-2); background: var(--df-surface-2);
   border: 1px solid var(--df-line); border-radius: 8px; padding: 14px 16px; margin: 0; }
 </style>
