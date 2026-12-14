@@ -157,6 +157,16 @@ def _segment_value(key: str, fields: dict, doc_type: str, category_path: str, no
         if key == "amount":
             value = _amount_value(value, func)
         return value, ("ok" if value else "missing")
+    if key == "field":
+        # 通用自定义字段占位符：{field:船名}。补录的业务字段由此进入文件名。
+        if not func:
+            return "", "unknown"
+        entry = fields.get(func)
+        if not entry or not str(entry[0]).strip():
+            return "", "missing"
+        if float(entry[1]) < gate:
+            return "", "low_confidence"
+        return str(entry[0]), "ok"
     if key == "type":
         return (doc_type or ""), ("ok" if doc_type else "missing")
     if key == "category":

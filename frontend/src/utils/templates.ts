@@ -53,6 +53,7 @@ export const RENAME_TOKENS: TemplateToken[] = [
   { token: '{counterparty}', label: '对方单位' },
   { token: '{contract_no}', label: '合同号' },
   { token: '{doc_no}', label: '单据编号' },
+  { token: '{field:字段名}', label: '自定义字段' },
   { token: '{amount}', label: '金额' },
   { token: '{type}', label: '单据类型' },
   { token: '{title}', label: '标题' },
@@ -62,8 +63,15 @@ export const RENAME_TOKENS: TemplateToken[] = [
 // {underscore} 是旧写法：仍参与渲染，但不再作为可选项露出。
 const KNOWN = new Set([...Object.keys(SAMPLE), 'underscore'])
 
-function segmentValue(key: string): string {
+function splitToken(tok: string): { key: string; func: string } {
+  const i = tok.indexOf(':')
+  return i === -1 ? { key: tok.trim(), func: '' } : { key: tok.slice(0, i).trim(), func: tok.slice(i + 1).trim() }
+}
+
+function segmentValue(tok: string): string {
+  const { key, func } = splitToken(tok)
   if (key === 'underscore') return '_'
+  if (key === 'field') return func ? `〈${func}〉` : ''
   return KNOWN.has(key) ? SAMPLE[key] : ''
 }
 
@@ -111,8 +119,8 @@ export function previewSegments(template: string): string[] {
 export function unknownTokens(template: string): string[] {
   const found: string[] = []
   for (const m of (template || '').matchAll(/\{([^{}]*)\}/g)) {
-    const key = (m[1] || '').trim()
-    if (!KNOWN.has(key) && !found.includes(m[0])) found.push(m[0])
+    const { key } = splitToken(m[1] || '')
+    if (!KNOWN.has(key) && key !== 'field' && !found.includes(m[0])) found.push(m[0])
   }
   return found
 }

@@ -51,6 +51,24 @@ def test_derive_refuses_names_that_would_poison_the_format(filename, original):
     assert _derive(filename, original=original) is None
 
 
+def test_descriptive_rename_learns_title():
+    """把名字改回描述性原名（含内容数字）应学成 {title}，而不是因数字字面量被拒。"""
+    from backend.services import naming_memory
+
+    original = "瑞虎 5000吨 货权 12.09 陕建"
+    fields = {"合同编号": ("SDQYJ-1", 0.9)}
+    t = naming_memory.derive_template(original + ".pdf", fields, "提货单", "业务/提货单", original)
+    assert t == "{title}", t
+
+
+def test_custom_field_rename_learns_field_placeholder():
+    from backend.services import naming_memory
+
+    fields = {"船名": ("瑞虎", 1.0), "合同编号": ("SDQYJ-1", 0.9)}
+    t = naming_memory.derive_template("瑞虎_SDQYJ-1.pdf", fields, "提货单", "业务/提货单", "IMG_1")
+    assert t == "{field:船名}_{contract_no}", t
+
+
 def test_derive_renders_back_exactly(db):
     """反推出的格式必须能原样渲染回这个名字，否则说明有片段被丢了。"""
     from backend.services import naming, naming_memory

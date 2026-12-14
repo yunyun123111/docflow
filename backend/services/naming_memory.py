@@ -73,7 +73,7 @@ def _values(fields_map: dict, doc_type: str, category_path: str, original_stem: 
     contract_no = get("contract_no")
     # date 不在 _FIELD_KEYS 里（占位符 {date} 取的是中文字段「日期」），单独取
     date_entry = fields_map.get(FIELD_DATE)
-    return {
+    values = {
         "company": get("company"),
         "counterparty": get("counterparty"),
         "contract_no": contract_no,
@@ -85,6 +85,16 @@ def _values(fields_map: dict, doc_type: str, category_path: str, original_stem: 
         "title": naming._title_value(original_stem or "", contract_no),
         "orig": (original_stem or "").strip(),
     }
+    # 自定义补录字段也参与反推：手改名字里用到船名/吨数时，学成 {field:船名} 而非字面量
+    known_names = {naming.FIELD_COMPANY, naming.FIELD_COUNTERPARTY, naming.FIELD_CONTRACT_NO,
+                   naming.FIELD_DOC_NO, naming.FIELD_AMOUNT, FIELD_DATE}
+    for name, entry in fields_map.items():
+        if name in known_names:
+            continue
+        val = str(entry[0] if entry else "").strip()
+        if val:
+            values[f"field:{name}"] = val
+    return values
 
 
 def _variants(key: str, value: str) -> list[tuple[str, str]]:

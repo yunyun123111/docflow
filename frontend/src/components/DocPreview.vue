@@ -22,9 +22,11 @@ const newField = ref({ name: '', value: '' })
 
 async function addField() {
   const name = newField.value.name.trim()
+  const value = newField.value.value.trim()
   if (!name) { ElMessage.warning('先填字段名'); return }
+  if (!value) { ElMessage.warning('字段值不能为空'); return }
   if (!props.docId) return
-  await http.patch(`/documents/${props.docId}`, { fields: { [name]: newField.value.value } })
+  await http.patch(`/documents/${props.docId}`, { fields: { [name]: value } })
   newField.value = { name: '', value: '' }
   docInfo.value = await http.get(`/documents/${props.docId}`)
   emit('fields-changed')

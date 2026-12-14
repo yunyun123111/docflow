@@ -227,8 +227,10 @@ const newField = ref({ name: '', value: '' })
 /** 自由补录字段：识别只产出固定几项，业务字段（船名/货名/吨数…）允许手动加。 */
 async function addFieldHere() {
   const name = newField.value.name.trim()
+  const value = newField.value.value.trim()
   if (!name || !detail.value) { ElMessage.warning('先填字段名'); return }
-  await http.patch(`/documents/${detail.value.id}`, { fields: { [name]: newField.value.value } })
+  if (!value) { ElMessage.warning('字段值不能为空'); return }
+  await http.patch(`/documents/${detail.value.id}`, { fields: { [name]: value } })
   newField.value = { name: '', value: '' }
   ElMessage.success(`已添加字段「${name}」`)
   await loadDetail(detail.value.id)
@@ -349,6 +351,9 @@ onActivated(loadQueue)
             </div>
             <div class="muted hint">按当前模板将命名为</div>
             <div class="mono naming-preview">{{ namingPreview }}</div>
+            <div v-if="detail.naming.source === 'learned'" class="muted hint naming-skip">
+              建议格式（学自你上次手改）：{{ detail.naming.pattern }}；归档即采用，可在上方「指定文件名」覆盖
+            </div>
             <div v-for="s in skippedSegments" :key="s.token" class="muted hint naming-skip">
               {{ '{' + s.token + '}' }}：{{ skipReason(s.reason) }}
             </div>

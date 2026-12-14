@@ -77,6 +77,17 @@ def test_gate_is_configurable(monkeypatch):
     assert naming.render_name("{contract_no}", fields, ".pdf", now=NOW) == "80051234.pdf"
 
 
+def test_custom_field_usable_in_name():
+    """补录的业务字段通过 {field:名称} 进入文件名——添加字段才有实际用途。"""
+    fields = {"船名": ("瑞虎", 1.0), FIELD_CONTRACT_NO: ("XS-1", 0.9)}
+    assert naming.render_name("{field:船名}_{contract_no}", fields, ".pdf", now=NOW) == "瑞虎_XS-1.pdf"
+
+
+def test_custom_field_missing_skips_segment():
+    fields = {FIELD_CONTRACT_NO: ("XS-1", 0.9)}
+    assert naming.render_name("{field:船名}_{contract_no}", fields, ".pdf", now=NOW) == "XS-1.pdf"
+
+
 # ---------------- 标题不重复 / 去残留 ----------------
 
 def test_title_does_not_repeat_date_or_contract_no():
