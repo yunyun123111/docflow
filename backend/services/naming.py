@@ -22,12 +22,12 @@ from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.models import RenameTemplate
-from backend.services.fields import FIELD_AMOUNT, FIELD_COMPANY, FIELD_CONTRACT_NO, FIELD_COUNTERPARTY, FIELD_DATE
+from backend.services.fields import FIELD_AMOUNT, FIELD_COMPANY, FIELD_CONTRACT_NO, FIELD_COUNTERPARTY, FIELD_DATE, FIELD_DOC_NO
 from backend.utils.fs import safe_filename
 
 _FIELD_KEYS = {
     "company": FIELD_COMPANY, "counterparty": FIELD_COUNTERPARTY,
-    "contract_no": FIELD_CONTRACT_NO, "amount": FIELD_AMOUNT,
+    "contract_no": FIELD_CONTRACT_NO, "amount": FIELD_AMOUNT, "doc_no": FIELD_DOC_NO,
 }
 
 

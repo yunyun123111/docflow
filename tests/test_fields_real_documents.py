@@ -198,3 +198,46 @@ def test_invalid_month_day_rejected():
 def test_separated_date_still_wins_over_compact():
     ex = F.extract("20260512_合同.pdf", "签订日期：2026年3月5日\n")
     assert _v(ex, F.FIELD_DATE) == "2026-03-05", ex.values
+
+
+# ---------------- 真实放货通知：截止日不是单据日、放货单号不是合同号 ----------------
+
+RELEASE_NOTICE = """货物放行通
+放货单号：SDHX-SDQYJ-2026120901
+知
+TO: 山港昌瑞达矿业(山东)有限公司
+联系人：李杰15854634631
+船名：MV ORANGE TIGER/瑞虎
+货物名称：PB粉
+数量：5000湿吨
+港口：日照港
+提货单位：陕西建工材料设备物流集团有限公司
+上述货物届时由该公司自行安排提货，提货方应在2027年1月8 日前提完货物，
+否则超期所产生的实际堆存费由提货方承担。
+山东乐象供应链管理有限公司
+2026.年12月.09日
+"""
+
+
+def test_deadline_date_not_used_as_document_date():
+    """「应在2027年1月8日前提完货物」是提货截止日；落款 2026.年12月.09日 才是单据日期。"""
+    ex = F.extract("瑞虎 5000吨 货权 12.09 陕建.pdf", RELEASE_NOTICE)
+    assert _v(ex, F.FIELD_DATE) == "2026-12-09", ex.values
+
+
+def test_ocr_mangled_signature_date_parses():
+    ex = F.extract("扫描件.pdf", "山东乐象供应链管理有限公司\n2026.年12月.09日\n")
+    assert _v(ex, F.FIELD_DATE) == "2026-12-09", ex.values
+
+
+def test_release_notice_number_is_not_contract_no():
+    """放货单号 SDHX-SDQYJ-… 里的编号串不能被短模式截走当合同号。"""
+    ex = F.extract("瑞虎.pdf", RELEASE_NOTICE)
+    assert F.FIELD_CONTRACT_NO not in ex.values, ex.values
+    # 但它是这份文件的身份，应落在独立的「单据编号」字段（完整号，不截断）
+    assert _v(ex, F.FIELD_DOC_NO) == "SDHX-SDQYJ-2026120901", ex.values
+
+
+def test_labeled_date_beats_earlier_plain_date():
+    ex = F.extract("单据.pdf", "备注：2026-01-01\n签订日期：2026-03-05\n")
+    assert _v(ex, F.FIELD_DATE) == "2026-03-05", ex.values

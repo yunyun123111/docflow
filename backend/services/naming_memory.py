@@ -77,6 +77,7 @@ def _values(fields_map: dict, doc_type: str, category_path: str, original_stem: 
         "company": get("company"),
         "counterparty": get("counterparty"),
         "contract_no": contract_no,
+        "doc_no": get("doc_no"),
         "amount": get("amount"),
         "date": str(date_entry[0] if date_entry else "").strip(),
         "type": (doc_type or "").strip(),

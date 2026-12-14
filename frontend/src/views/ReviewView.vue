@@ -197,6 +197,49 @@ async function useCandidate(f: any, c: any) {
   await saveField(f)
 }
 
+/** 审核中直接改名：不必先归档。走 rename 接口，顺带把这次手改记成命名习惯。 */
+async function renameNow() {
+  const d = detail.value
+  if (!d) return
+  const stem = (d.current_filename || '').replace(/\.[^.]+$/, '')
+  let value: string
+  try {
+    const r: any = await ElMessageBox.prompt('输入新文件名（不含扩展名）', '重命名', {
+      inputValue: stem,
+      confirmButtonText: '改名',
+      cancelButtonText: '取消',
+      inputPattern: /\S+/,
+      inputErrorMessage: '文件名不能为空',
+    })
+    value = r.value
+  } catch (e) {
+    if (e === 'cancel' || e === 'close') return
+    throw e   // 只吞用户取消；其余错误要暴露，不能静默失败
+  }
+  await http.post(`/documents/${d.id}/rename`, { filename: value })
+  ElMessage.success('已重命名')
+  await loadDetail(d.id)
+  await loadQueue()
+}
+
+const newField = ref({ name: '', value: '' })
+
+/** 自由补录字段：识别只产出固定几项，业务字段（船名/货名/吨数…）允许手动加。 */
+async function addFieldHere() {
+  const name = newField.value.name.trim()
+  if (!name || !detail.value) { ElMessage.warning('先填字段名'); return }
+  await http.patch(`/documents/${detail.value.id}`, { fields: { [name]: newField.value.value } })
+  newField.value = { name: '', value: '' }
+  ElMessage.success(`已添加字段「${name}」`)
+  await loadDetail(detail.value.id)
+  await loadQueue()
+}
+
+async function onFieldsChanged() {
+  if (activeId.value) await loadDetail(activeId.value)
+  await loadQueue()
+}
+
 const NAMING_SKIP_CN: Record<string, string> = {
   no_doc_date: '未识别到文档日期，已跳过（不会冒充整理当天）',
   low_confidence: '置信度太低，未入名',
@@ -270,7 +313,7 @@ onActivated(loadQueue)
       </el-card>
 
       <div class="pv-wrap">
-        <DocPreview v-if="activeId" :doc-id="activeId" :pane="true" height="100%" />
+        <DocPreview v-if="activeId" :doc-id="activeId" :pane="true" height="100%" @fields-changed="onFieldsChanged" />
         <el-empty v-else description="左侧选择一件开始审核" />
       </div>
 
@@ -299,6 +342,11 @@ onActivated(loadQueue)
           </el-form>
 
           <div v-if="detail?.naming" class="naming-box">
+            <div class="cur-name">
+              <span class="muted hint">当前</span>
+              <span class="mono cur-name-text" :title="detail.current_filename">{{ detail.current_filename }}</span>
+              <el-button size="small" text type="primary" @click="renameNow">重命名</el-button>
+            </div>
             <div class="muted hint">按当前模板将命名为</div>
             <div class="mono naming-preview">{{ namingPreview }}</div>
             <div v-for="s in skippedSegments" :key="s.token" class="muted hint naming-skip">
@@ -339,6 +387,11 @@ onActivated(loadQueue)
                 </div>
               </div>
               <div v-if="!(detail?.fields || []).length" class="muted hint">没有识别到字段</div>
+              <div class="add-field">
+                <el-input v-model="newField.name" size="small" placeholder="字段名，如 船名" style="width: 110px" />
+                <el-input v-model="newField.value" size="small" placeholder="值" style="flex: 1 1 auto" />
+                <el-button size="small" type="primary" plain @click="addFieldHere">添加</el-button>
+              </div>
             </el-collapse-item>
           </el-collapse>
 
@@ -370,7 +423,7 @@ onActivated(loadQueue)
       </el-card>
 
       <div class="pv-wrap">
-        <DocPreview v-if="activeGroup" :doc-id="activeGroup.base_id" :pane="true" height="100%" />
+        <DocPreview v-if="activeGroup" :doc-id="activeGroup.base_id" :pane="true" height="100%" @fields-changed="onFieldsChanged" />
         <el-empty v-else description="左侧选择一个批次" />
       </div>
 
@@ -424,6 +477,9 @@ onActivated(loadQueue)
 .naming-box { border: 1px dashed var(--df-line); border-radius: 8px; padding: 8px 10px; margin: 0 0 10px;
   display: flex; flex-direction: column; gap: 4px; }
 .naming-preview { font-size: 12.5px; word-break: break-all; color: var(--el-text-color-primary); }
+.cur-name { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.cur-name-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--el-text-color-regular); }
 .naming-skip { font-size: 11.5px; }
 .warn-box { border: 1px solid var(--el-color-warning-light-5); background: var(--el-color-warning-light-9);
   border-radius: 8px; padding: 6px 10px; margin: 0 0 10px; display: flex; flex-direction: column; gap: 2px; }
@@ -436,6 +492,7 @@ onActivated(loadQueue)
   color: var(--el-text-color-secondary); }
 .conf.mid { color: var(--el-color-warning); }
 .cands { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding-left: 90px; margin-top: 4px; font-size: 11.5px; }
+.add-field { display: flex; gap: 6px; align-items: center; margin-top: 8px; }
 .cand { border: 1px solid var(--df-line); background: var(--df-well); color: var(--el-text-color-regular);
   border-radius: 6px; padding: 1px 6px; cursor: pointer; font-size: 11.5px; max-width: 160px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

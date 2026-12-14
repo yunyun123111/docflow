@@ -216,16 +216,16 @@ def test_review_typed_filename_also_learns(client, db, tmp_base):
     doc = db.query(Document).filter(Document.original_filename == "无题扫描件.txt").first()
     assert doc.status == "need_review", doc.confidence_detail
 
-    contract_no = next((f.value for f in doc.fields if f.name == "合同编号"), None)
-    assert contract_no, {f.name: f.value for f in doc.fields}
-    typed = f"{contract_no}_明细"
+    doc_no = next((f.value for f in doc.fields if f.name == "单据编号"), None)
+    assert doc_no, {f.name: f.value for f in doc.fields}
+    typed = f"{doc_no}_明细"
     r = client.post(f"/api/review/{doc.id}/approve",
                     json={"document_type": "仓储服务费用明细", "filename": typed})
     assert r.status_code == 200, r.text
     rows = db.query(NamingPattern).all()
     assert len(rows) == 1
     assert rows[0].document_type == "仓储服务费用明细"
-    assert rows[0].pattern == "{contract_no}_明细"
+    assert rows[0].pattern == "{doc_no}_明细"
 
 
 def test_learning_skips_name_the_baseline_already_produces(db, tmp_base):

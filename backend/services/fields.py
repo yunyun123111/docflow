@@ -12,6 +12,7 @@ FIELD_DATE = "日期"
 FIELD_AMOUNT = "金额"
 FIELD_COUNTERPARTY = "对方单位"
 FIELD_UNIT_PRICE = "单价"
+FIELD_DOC_NO = "单据编号"
 
 
 @dataclass
@@ -45,7 +46,13 @@ def _snippet(text: str, start: int, end: int) -> str:
     return re.sub(r"\s+", " ", text[a:b]).strip()
 
 
-_DATE_RE = re.compile(r"(20\d{2})\s*[-/年._]\s*(\d{1,2})\s*[-/月._]\s*(\d{1,2})")
+# 日期分隔符容忍 OCR 噪声：扫描件落款常被打成「2026.年12月.09日」。
+# 分隔符用 * 而非 ?，才能接住「.年」「月.」这类叠字；前后数字边界防止把合同号/电话里的数字读成日期。
+_DATE_RE = re.compile(r"(?<![0-9A-Za-z])(20\d{2})\s*[-/._年]*\s*(\d{1,2})\s*[-/._月]*\s*(\d{1,2})(?![0-9A-Za-z])")
+# 截止/交货/有效期里的日期不是单据日期：「提货方应在2027年1月8日前提完货物」曾被当成出具日期
+_DATE_AVOID_RE = re.compile(r"截止|前提完|应在|提货期|交货期|有效期|到期|之前提完|限于")
+_DATE_LABEL_HEAD_RE = re.compile(
+    r"(?:签订日期|签约日期|签署日期|开票日期|出单日期|签发日期|制单日期|日期|Date)\s*[：:]?", re.I)
 # 扫描件文件名最常见的就是 20260512_xxx.pdf。紧凑式必须独立成串：前后再接字母数字就
 # 不是日期，否则合同号 XS20260801 里的数字会被读成 2026-08-01。
 _DATE_COMPACT_RE = re.compile(r"(?<![0-9A-Za-z])(20\d{2})(\d{2})(\d{2})(?![0-9A-Za-z])")
@@ -69,6 +76,13 @@ _NO_SHORT_RE = re.compile(
 # 文件名里的“合同/发票”字样太常见，只用显式标签，避免把“专用发票8005”里的 8005 当编号。
 _NO_RES_FILE = [(_NO_LABEL_RE, 0.9), (_NO_SHORT_RE, 0.55)]
 _NO_RES_BODY = [(_NO_LABEL_RE, 0.92), (_NO_ANY_RE, 0.8), (_NO_SHORT_RE, 0.6)]
+# 单据自己的单号不是合同号：放货/出库/提货/结算单号、发票号码里的编号串曾被短模式截走当合同号
+_NO_AVOID_RE = re.compile(r"放货单号|出库单号|提货单号|入库单号|结算单号|发票号码|纳税人识别号|单号|编号")
+# 单据自己的编号单独成字段：它是这份文件的身份，但不是它所属业务的合同号。
+# 放货/出库/结算单靠它命名与检索，归集仍只认合同号，避免自立门户建包。
+_DOC_NO_LABEL_RE = re.compile(
+    r"(?:放货单号|出库单号|提货单号|入库单号|结算单号|单据编号|发票号码|放货编号|出库编号)"
+    r"[号码:：\s]*([A-Za-z0-9][A-Za-z0-9\-_/（）()．.#·]{3,40})")
 # 单价不是金额。合同写「799.05元/湿吨」，总额在两行之后的「合同总金额(人民币) 7990500.00元」；
 # 把单价当金额，对账就会把每份合同都报成「金额不符」，业务包上的差额也是假的。
 # 括号段整体可选：「合同总金额：7990500.00元」不带(人民币)才是最常见写法。
@@ -178,7 +192,7 @@ def _valid_ymd(y: str, mo: str, d: str) -> bool:
 
 
 def _date_candidates(filename: str, body: str) -> list[Candidate]:
-    """带分隔符的写法优先于紧凑式，文件名优先于正文；月日越界的一律不要。"""
+    """显式日期标签 > 普通日期 > 文件名紧凑式；截止/交货类日期一律排除；月日越界不要。"""
     out: dict[str, Candidate] = {}
 
     def add(value: str, score: float, kind: str, m: re.Match, src: str, where: str) -> None:
@@ -188,15 +202,27 @@ def _date_candidates(filename: str, body: str) -> list[Candidate]:
         out[value] = Candidate(value, score, kind, m.start(), m.end(), where,
                                _snippet(src, m.start(), m.end()))
 
-    for src, where in ((filename or "", "filename"), (body[:3000], "text")):
+    def ymd(m: re.Match) -> str | None:
+        if not _valid_ymd(*m.groups()):
+            return None
+        y, mo, d = m.groups()
+        return f"{y}-{int(mo):02d}-{int(d):02d}"
+
+    scoped = body[:3000]
+    # 显式标签（签订/开票/出单日期…）最强：标签后就近取日期
+    for lm in _DATE_LABEL_HEAD_RE.finditer(scoped):
+        dm = _DATE_RE.search(scoped, lm.end(), lm.end() + 40)
+        if dm and (v := ymd(dm)):
+            add(v, 0.92, "date_labeled", dm, scoped, "text")
+    for src, where in ((filename or "", "filename"), (scoped, "text")):
         for m in _DATE_RE.finditer(src):
-            if _valid_ymd(*m.groups()):
-                y, mo, d = m.groups()
-                add(f"{y}-{int(mo):02d}-{int(d):02d}", 0.9, "date_sep", m, src, where)
+            if _DATE_AVOID_RE.search(_context_before(src, m.start(), 12)):
+                continue
+            if v := ymd(m):
+                add(v, 0.9, "date_sep", m, src, where)
     for m in _DATE_COMPACT_RE.finditer(filename or ""):
-        if _valid_ymd(*m.groups()):
-            y, mo, d = m.groups()
-            add(f"{y}-{int(mo):02d}-{int(d):02d}", 0.85, "date_compact", m, filename or "", "filename")
+        if v := ymd(m):
+            add(v, 0.85, "date_compact", m, filename or "", "filename")
     return sorted(out.values(), key=lambda c: (-c.score, c.where != "filename", c.start))
 
 
@@ -265,6 +291,9 @@ def _no_candidates(filename: str, body: str) -> list[Candidate]:
             for m in rx.finditer(src):
                 no = _clean_no(m.group(1))
                 if len(no) < 3:
+                    continue
+                # 短模式截到的是「放货单号：SDHX-…」里的尾巴时，那不是合同号
+                if kind == "pattern" and _NO_AVOID_RE.search(_context_before(src, m.start(), 10)):
                     continue
                 score = min(cap, c)
                 if where == "filename" and stem and len(no) >= 0.8 * len(stem):
@@ -335,6 +364,12 @@ def extract(filename: str, text: str) -> Extracted:
 
     put(FIELD_DATE, _date_candidates(filename, body))
     put(FIELD_CONTRACT_NO, _no_candidates(filename, body))
+    dm = _DOC_NO_LABEL_RE.search(body[:5000])
+    if dm:
+        no = _clean_no(dm.group(1))
+        if len(no) >= 3:
+            put(FIELD_DOC_NO, [Candidate(no, 0.9, "doc_no_label", dm.start(), dm.end(), "text",
+                                         _snippet(body, dm.start(), dm.end()))])
 
     scoped = body[:6000]
     unit_c = _unit_price_candidate(scoped)

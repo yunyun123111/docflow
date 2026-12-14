@@ -4,6 +4,7 @@ import { ElMessage } from 'element-plus'
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import http, { authHeaders, desktop, mediaUrl } from '../api/client'
 import { fmtTime } from '../utils/format'
+import { fieldSourceText } from '../utils/labels'
 
 /**
  * 统一预览组件：文档库与人工审核共用。
@@ -14,6 +15,21 @@ import { fmtTime } from '../utils/format'
 const props = withDefaults(defineProps<{ docId?: number | null; pane?: boolean; height?: string; showName?: boolean }>(), {
   docId: null, pane: false, height: '100%', showName: true,
 })
+const emit = defineEmits<{ (e: 'fields-changed'): void }>()
+
+// 自定义字段：识别只产出固定几项，业务上常还要记船名/货名/吨数等，允许自由补录
+const newField = ref({ name: '', value: '' })
+
+async function addField() {
+  const name = newField.value.name.trim()
+  if (!name) { ElMessage.warning('先填字段名'); return }
+  if (!props.docId) return
+  await http.patch(`/documents/${props.docId}`, { fields: { [name]: newField.value.value } })
+  newField.value = { name: '', value: '' }
+  docInfo.value = await http.get(`/documents/${props.docId}`)
+  emit('fields-changed')
+  ElMessage.success(`已添加字段「${name}」`)
+}
 
 const PDF_BASE = new URL('pdfjs/', document.baseURI).href
 let pdfjsLib: any = null
@@ -403,10 +419,17 @@ defineExpose({ goPage, step, zoomBy, rotate, setZoom, load, tab, reload: load })
             <el-descriptions-item label="路径" :span="2"><span class="mono">{{ docInfo.path }}</span></el-descriptions-item>
           </el-descriptions>
           <h4>识别字段</h4>
+          <div class="add-field">
+            <el-input v-model="newField.name" size="small" placeholder="字段名，如 船名 / 吨数" style="width: 150px" />
+            <el-input v-model="newField.value" size="small" placeholder="值" style="flex: 1 1 auto" />
+            <el-button size="small" type="primary" plain @click="addField">添加字段</el-button>
+          </div>
           <el-table v-if="docInfo?.fields?.length" :data="docInfo.fields" size="small" max-height="240">
             <el-table-column prop="name" label="字段" width="140" />
             <el-table-column prop="value" label="值" show-overflow-tooltip />
-            <el-table-column prop="source" label="来源" width="90" />
+            <el-table-column prop="source" label="来源" width="90">
+              <template #default="{ row }">{{ fieldSourceText(row.source) }}</template>
+            </el-table-column>
             <el-table-column prop="confidence" label="可信度" width="90" />
           </el-table>
           <div v-else class="muted hint">没有识别到结构化字段</div>
@@ -451,4 +474,5 @@ defineExpose({ goPage, step, zoomBy, rotate, setZoom, load, tab, reload: load })
 .pv-foot { padding: 6px 12px; border-top: 1px solid var(--df-line); }
 .pv-spin { position: absolute; right: 18px; top: 18px; color: var(--el-color-primary); }
 .pv.pane { border: 1px solid var(--df-line); border-radius: var(--df-radius); overflow: hidden; }
+.add-field { display: flex; gap: 6px; align-items: center; margin: 0 0 8px; }
 </style>

@@ -225,3 +225,21 @@ def test_evidence_column_exists_on_fresh_db(db):
 
     cols = {c["name"] for c in sa_inspect(engine).get_columns("document_fields")}
     assert "evidence" in cols, cols
+
+
+def test_custom_field_can_be_added_and_survives_reprocess(client, db, tmp_base):
+    """自由补录的业务字段（船名/吨数…）以 manual 落库，重新识别不得冲掉。"""
+    from backend.models import Document
+    from backend.services.pipeline import pipeline
+
+    doc = _run_contract(client, db, "自定义字段.txt")
+    r = client.patch(f"/api/documents/{doc.id}", json={"fields": {"船名": "山东和平"}})
+    assert r.status_code == 200, r.text
+    row = next(f for f in r.json()["fields"] if f["name"] == "船名")
+    assert row["value"] == "山东和平"
+    assert row["source"] == "manual" and row["confidence"] == 1.0
+
+    pipeline.recognize(db, db.get(Document, doc.id))
+    db.expire_all()
+    names = {f.name for f in db.get(Document, doc.id).fields}
+    assert "船名" in names, names
