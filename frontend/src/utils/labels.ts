@@ -10,3 +10,12 @@ export const OP_CN: Record<string, string> = {
 export function opText(op?: string | null): string {
   return (op && OP_CN[op]) || op || ''
 }
+
+/** 字段取值来源：让用户一眼分清「机器猜的」和「自己填的」。 */
+export const FIELD_SOURCE_CN: Record<string, string> = {
+  rule: '规则', ai: 'AI', manual: '人工', sample: '样例',
+}
+
+export function fieldSourceText(source?: string | null): string {
+  return (source && FIELD_SOURCE_CN[source]) || source || ''
+}

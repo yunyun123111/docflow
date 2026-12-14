@@ -118,7 +118,7 @@ onMounted(() => {
   timer = window.setInterval(() => { pollJob(); refreshInbox() }, 2500)
   compTimer = window.setInterval(refreshComponents, 15000)
 })
-onActivated(() => { pollJob(); refreshInbox() })
+onActivated(() => { pollJob(); refreshInbox(); refreshComponents() })
 onBeforeUnmount(() => {
   window.clearInterval(timer)
   window.clearInterval(compTimer)
@@ -169,6 +169,14 @@ onBeforeUnmount(() => {
           <div v-else class="muted hint">
             任务空闲。监控目录/邮箱收件会在后台自动整理，这里也可以手动指定一个目录。
           </div>
+          <div class="hint" :class="{ warn: components.keep_original_files === false }" style="margin-top: 8px; font-size: 12px">
+            <template v-if="components.keep_original_files === false">
+              注意：当前已关闭「保留原文件」，整理外部目录会直接移动原位置文件（可在 设置→目录与归档 改回复制）。
+            </template>
+            <template v-else>
+              安全模式：整理外部目录/监控目录时默认只复制不移动，原位置文件保持不变（可在 设置→目录与归档 调整）。
+            </template>
+          </div>
         </el-card>
 
         <el-card class="page-card" header="后台组件">
@@ -195,6 +203,7 @@ onBeforeUnmount(() => {
               <span class="mono muted">{{ r.confidence != null ? Math.round(r.confidence * 100) + '%' : '' }}</span>
             </div>
             <div v-if="r.error" class="err">{{ r.error }}</div>
+            <div v-for="(w, i) in r.parse_warnings || []" :key="i" class="warn-line">⚠ {{ w }}</div>
           </div>
         </div>
       </div>
@@ -231,5 +240,7 @@ onBeforeUnmount(() => {
 .res-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .res-meta { display: flex; gap: 6px; align-items: center; font-size: 12px; margin-top: 3px; flex-wrap: wrap; }
 .err { color: var(--el-color-danger); font-size: 12px; margin-top: 2px; }
+.warn-line { color: var(--el-color-warning); font-size: 11.5px; margin-top: 2px; }
+.warn { color: var(--el-color-warning); }
 @media (max-width: 1080px) { .org-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

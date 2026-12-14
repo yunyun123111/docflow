@@ -31,16 +31,28 @@ _FIELD_KEYS = {
 }
 
 
-# 公司简称：去掉行政区划前缀里用不上的部分和一堆组织形式后缀，只留字号+行业
+# 公司简称：去掉组织形式后缀、括号里的行政区划、以及分支机构尾巴，只留字号+行业。
+# 城市字号前缀（青岛中资…）保留：它是字号的一部分，去掉会和别的公司撞名。
 _COMPANY_SUFFIX_RE = re.compile(
-    r"(?:股份有限公司|有限责任公司|有限公司|股份公司|集团公司|集团|公司|厂|商行|商行$|商店|经营部)$")
-_CN_DATE_RE = re.compile(r"^\s*(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})?")
+    r"(?:股份有限公司|有限责任公司|有限公司|股份公司|集团公司|集团|公司|厂|商行|商店|经营部)$")
+# 组织形式词不锚定：「中国建设银行股份有限公司太原分行」里它在城市名前面，锚定后缀够不着
+_COMPANY_FORM_RE = re.compile(r"股份有限公司|有限责任公司|有限公司|股份公司|集团公司")
+_COMPANY_BRANCH_RE = re.compile(r"(?:分行|支行|分公司|支公司|办事处|营业部)$")
+_COMPANY_REGION_RE = re.compile(r"[（(][^（）()]{1,12}[)）]")
+_CN_DATE_RE = re.compile(r"^\s*(\d{4})\s*[-/.年_]\s*(\d{1,2})\s*[-/.月_]\s*(\d{1,2})?")
+# 标题位开头残留的日期串：扫描件原名常是 20260305_xxx，日期已单独成段就别再拖进标题
+_LEADING_DATE_RE = re.compile(r"^\s*(?:20\d{2}[-/年._]?\d{1,2}[-/月._]?\d{1,2}|20\d{6})\s*[_\-.\s]*")
+_EXT_RESIDUE_RE = re.compile(
+    r"\.(pdf|jpe?g|png|gif|bmp|tiff?|webp|docx?|xlsx?|pptx?|txt|csv|ofd)(-\d+)?\s*$", re.I)
 
 
 def company_short(value: str) -> str:
     """公司全称 → 简称。渲染与命名格式反推共用同一套规则，两边才不会打架。"""
     raw = (value or "").strip()
-    stripped = _COMPANY_SUFFIX_RE.sub("", raw).strip()
+    stripped = _COMPANY_REGION_RE.sub("", raw)
+    stripped = _COMPANY_FORM_RE.sub("", stripped)
+    stripped = _COMPANY_BRANCH_RE.sub("", stripped.strip())
+    stripped = _COMPANY_SUFFIX_RE.sub("", stripped.strip()).strip()
     return stripped or raw
 
 
@@ -75,72 +87,125 @@ def _field_str(fields: dict[str, tuple[Any, float]], name: str) -> str:
     return str(v[0]) if v else ""
 
 
-def _title_value(original: str, contract_no: str) -> str:
-    """{title} 去掉已经单独成段的合同号，也丢掉 .pdf-1 这类上传残留。
+def _title_value(original: str, contract_no: str, used: tuple = ()) -> str:
+    """{title} 去掉已经单独成段的值（合同号/日期/公司…），也丢掉 .pdf-1 这类上传残留。
 
-    扫描件的文件名往往就是合同号，原样拼进模板会得到
-    20260512_HSYCXS（DD）-2026-0236_HSYCXS（DD）-2026-0236.pdf-1.pdf 这种名字。
+    扫描件的文件名往往就是「日期_合同号_描述」，原样拼进模板会得到
+    20260512_HSYCXS（DD）-2026-0236_20260512_销售合同.pdf 这种日期重复两次的名字。
+    used 是本次渲染里已经用掉的段值，标题位不该再把它们重复一遍。
     """
     t = original or ""
     if contract_no and contract_no in t:
         t = t.replace(contract_no, "")
+    for v in used:
+        if v and v in t:
+            t = t.replace(v, "")
+    t = _LEADING_DATE_RE.sub("", t)
     t = t.strip(" _.-（）()【】")
+    t = _EXT_RESIDUE_RE.sub("", t).strip(" _.-")
     if not t or re.fullmatch(r"(?:pdf|jpg|jpeg|png|gif|bmp|webp|tiff|docx?|xlsx?|pptx?|txt|csv|pdf-\d+|\d+)[- _]?\d*", t, re.I):
         return ""
     return t
 
 
+def _conf_gate() -> float:
+    return float(getattr(settings, "NAMING_MIN_FIELD_CONFIDENCE", 0.6))
+
+
 def _segment_value(key: str, fields: dict, doc_type: str, category_path: str, now: datetime,
-                   original: str, func: str = "") -> str:
+                   original: str, func: str = "", used: tuple = ()) -> tuple[str, str]:
+    """返回 (段值, 原因)。原因让界面能说清「这一段为什么是空的」，而不是静默塌掉。
+
+    契约：
+    - {date}/{year:doc}/{month:doc}/{day:doc} 取文档日期；缺失就空着，绝不冒充处理当天。
+      想要处理时间请显式写 {date:archived}/{year}/{month}/{day}。
+    - 字段置信度低于 NAMING_MIN_FIELD_CONFIDENCE 的值不入名：猜测不该和确证同权。
+    """
+    gate = _conf_gate()
     # 占位符名（company/date/amount）和库里的中文字段名是两套标识，先分清再取值
     if key == "date":
-        return _date_value(_field_str(fields, FIELD_DATE) or now.strftime("%Y-%m-%d"), func)
+        if func == "archived":
+            return _date_value(now.strftime("%Y-%m-%d"), ""), "ok"
+        entry = fields.get(FIELD_DATE)
+        if not entry or not str(entry[0]).strip():
+            return "", "no_doc_date"
+        if float(entry[1]) < gate:
+            return "", "low_confidence"
+        return _date_value(str(entry[0]), func), "ok"
+    if key in ("year", "month", "day"):
+        if func == "doc":
+            entry = fields.get(FIELD_DATE)
+            if not entry or not str(entry[0]).strip():
+                return "", "no_doc_date"
+            if float(entry[1]) < gate:
+                return "", "low_confidence"
+            m = _CN_DATE_RE.match(str(entry[0]))
+            if not m:
+                return "", "no_doc_date"
+            y, mo, d = m.group(1), int(m.group(2)), int(m.group(3) or 1)
+            return {"year": y, "month": f"{mo:02d}", "day": f"{d:02d}"}[key], "ok"
+        return now.strftime({"year": "%Y", "month": "%m", "day": "%d"}[key]), "ok"
     if key in _FIELD_KEYS:
-        value = _field_str(fields, _FIELD_KEYS[key])
+        entry = fields.get(_FIELD_KEYS[key])
+        if not entry or not str(entry[0]).strip():
+            return "", "missing"
+        if float(entry[1]) < gate:
+            return "", "low_confidence"
+        value = str(entry[0])
         if key in ("company", "counterparty") and func == "short":
-            return company_short(value)
+            value = company_short(value)
         if key == "amount":
-            return _amount_value(value, func)
-        return value
-    if key == "year":
-        return now.strftime("%Y")
-    if key == "month":
-        return now.strftime("%m")
-    if key == "day":
-        return now.strftime("%d")
+            value = _amount_value(value, func)
+        return value, ("ok" if value else "missing")
     if key == "type":
-        return doc_type or ""
+        return (doc_type or ""), ("ok" if doc_type else "missing")
     if key == "category":
         leaf = (category_path or "").split("/")[-1] if category_path else ""
-        return leaf if func != "root" else (category_path or "").split("/")[0]
+        value = leaf if func != "root" else (category_path or "").split("/")[0]
+        return value, ("ok" if value else "missing")
     if key == "title":
-        return _title_value(original, _field_str(fields, FIELD_CONTRACT_NO))
+        value = _title_value(original, _field_str(fields, FIELD_CONTRACT_NO), used)
+        return value, ("ok" if value else "missing")
     if key == "orig":
-        return original or ""
+        return (original or ""), ("ok" if original else "missing")
     if key == "underscore":
-        return "_"
-    return ""  # 未知占位符按空处理
+        return "_", "ok"
+    return "", "unknown"  # 未知占位符按空处理
 
 
 def _render(pattern: str, fields: dict, doc_type: str, category_path: str,
-            now: datetime, original: str) -> str:
+            now: datetime, original: str) -> tuple[str, list[dict]]:
     out: list[str] = []
+    infos: list[dict] = []
+    used: list[str] = []
     rest = pattern
     while "{" in rest:
         head, _, tail = rest.partition("{")
         out.append(head)
         seg, _, rest = tail.partition("}")
         key, sep, func = seg.partition(":")
-        out.append(_segment_value(key.strip(), fields, doc_type, category_path, now, original,
-                                  func.strip() if sep else ""))
+        value, reason = _segment_value(key.strip(), fields, doc_type, category_path, now, original,
+                                       func.strip() if sep else "", tuple(used))
+        out.append(value)
+        if value:
+            used.append(value)
+        infos.append({"token": seg.strip(), "value": value, "reason": reason})
     out.append(rest)
-    return "".join(out)
+    return "".join(out), infos
+
+
+def explain(pattern: str, fields: dict, doc_type: str = "", category_path: str = "",
+            now: datetime | None = None, original: str = "") -> list[dict]:
+    """逐段说明这个模板会取到什么、为什么空着——命名契约对用户可见的那一面。"""
+    _, infos = _render(pattern, fields, doc_type, category_path, now or datetime.now(), original)
+    return infos
 
 
 def render_name(pattern: str, fields: dict, ext: str, doc_type: str = "", category_path: str = "",
                 now: datetime | None = None, original: str = "") -> str:
     now = now or datetime.now()
-    base = re.sub(r"_{2,}", "_", _render(pattern, fields, doc_type, category_path, now, original)).strip("_.- ")
+    rendered, _ = _render(pattern, fields, doc_type, category_path, now, original)
+    base = re.sub(r"_{2,}", "_", rendered).strip("_.- ")
     if not base:
         base = original or "文档"
     return safe_filename(base, ext)
@@ -155,7 +220,8 @@ def render_path(template: str, fields: dict, doc_type: str, category_path: str,
         raw = raw.strip()
         if not raw:
             continue
-        seg = re.sub(r"_{2,}", "_", _render(raw, fields, doc_type, category_path, now, original)).strip("_.- ")
+        seg_raw, _ = _render(raw, fields, doc_type, category_path, now, original)
+        seg = re.sub(r"_{2,}", "_", seg_raw).strip("_.- ")
         if seg:
             segments.append(seg)
     return segments

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from datetime import datetime
@@ -25,7 +26,7 @@ from backend.models import (
     STATUS_PENDING, STATUS_PROCESSING, STATUS_RECYCLED,
 )
 from backend.services import fields as fields_service
-from backend.services.archive import log_operation, move_file, sha256_file
+from backend.services.archive import log_operation, move_file, place_file, sha256_file, should_preserve_source
 from backend.services.classifier import classify
 from backend.services.fingerprint import fingerprint as make_fp
 from backend.services.memory import record_hit
@@ -106,15 +107,14 @@ class Pipeline:
 
     def _drop_known(self, db: Session, files: list[Path]) -> list[Path]:
         """跳过已定性（归档/审核/重复）且内容相同的路径；同名不同内容仍处理。"""
-        known = {
-            (r[0], r[1])
-            for r in db.query(Document.original_path, Document.sha256).filter(
-                Document.status.in_((STATUS_ARCHIVED, STATUS_NEED_REVIEW, STATUS_DUPLICATE))).all()
-        }
+        known: dict[str, set[str]] = {}
+        for path, digest in db.query(Document.original_path, Document.sha256).filter(
+                Document.status.in_((STATUS_ARCHIVED, STATUS_NEED_REVIEW, STATUS_DUPLICATE))).all():
+            if path and digest:
+                known.setdefault(_norm_path(path), set()).add(digest)
         kept: list[Path] = []
         for p in files:
-            ps = str(p.resolve())
-            hashes = {h for (path, h) in known if path == ps}
+            hashes = known.get(_norm_path(p))
             if hashes:
                 try:
                     if sha256_file(p) in hashes:
@@ -277,6 +277,7 @@ class Pipeline:
 
         db.merge(DocumentText(document_id=doc.id, text=parsed.text,
                               text_spaced=space_cjk(parsed.text)))
+        doc.parse_warnings = list(parsed.warnings)
         # 证据只用用户上传时的原始名：current_filename 是上一次识别自己拼出来的，
         # 拿它再喂回去，被判成「发票_20260512_…pdf」的合同就永远翻不回来。
         probe_name = doc.original_filename or doc.current_filename or ""
@@ -290,7 +291,14 @@ class Pipeline:
         doc.fingerprint = make_fp(parsed.text)
         doc.has_seal = seal_check(path, doc.file_type)
         for name, (value, conf) in extracted.values.items():
-            self._set_field(db, doc.id, name, str(value), "rule", conf)
+            ev = dict(extracted.evidence.get(name) or {})
+            if ev.get("where") == "text":
+                from backend.services.parser import page_at
+
+                page = page_at(parsed.page_starts, ev.get("start", -1))
+                if page:
+                    ev["page"] = page
+            self._set_field(db, doc.id, name, str(value), "rule", conf, ev)
         for name, (value, conf) in cls.ai_fields.items():
             if name not in extracted.values:
                 self._set_field(db, doc.id, name, str(value), "ai", conf)
@@ -343,14 +351,15 @@ class Pipeline:
         target = _u(target_dir, safe_filename(new_name, suffix))
         src = Path(doc.current_path)
         old = str(src)
-        move_file(src, target)
+        _, copied = place_file(src, target)
         doc.current_path = str(target)
         doc.current_filename = target.name
         doc.archived_category_id = doc.suggested_category_id
         doc.status = STATUS_ARCHIVED
         doc.archived_at = datetime.now()
+        detail = "/".join(segments) + ("（复制，原文件保留）" if copied else "")
         log_operation(db, "archive", document_id=doc.id, old_path=old, new_path=str(target),
-                      detail="/".join(segments))
+                      detail=detail)
         db.commit()
         try:
             from backend.services import bundles as bundle_service
@@ -361,23 +370,55 @@ class Pipeline:
         return target
 
     def rename(self, db: Session, doc: Document, base: str) -> str:
-        """手动重命名（保持目录，只改名）；顺手把这次改名的命名习惯学下来。"""
-        src = Path(doc.current_path)
+        """手动重命名（托管目录内原地改名；外部原文件改复制到待整理区，保留原件）；顺手学习命名习惯。"""
+        src = Path(doc.current_path or doc.original_path)
         new_name = safe_filename(base, src.suffix)
         if new_name == src.name:
             return new_name
-        target = unique_filename(src.parent, new_name)
+        preserve = should_preserve_source(src)
+        dest_dir = settings.inbox_root if preserve else src.parent
+        target = unique_filename(dest_dir, new_name)
         old = str(src)
-        move_file(src, target)
+        _, copied = place_file(src, target)
         doc.current_path = str(target)
         doc.current_filename = target.name
-        log_operation(db, "rename", document_id=doc.id, old_path=old, new_path=str(target))
+        log_operation(db, "rename", document_id=doc.id, old_path=old, new_path=str(target),
+                      detail="复制并重命名，原文件保留" if copied else "")
         db.commit()
         try:
             # 用户亲手改的名字就是「这类文件该怎么叫」的一次标注：反推成命名格式存起来
             naming_memory.learn(db, doc, target.name)
         except Exception as exc:  # noqa: BLE001
             logger.warning("命名格式学习失败 doc=%s: %s", doc.id, exc)
+        return target.name
+
+    def rerender_name(self, db: Session, doc: Document) -> str | None:
+        """字段被人工修正后按当前模板重算归档名。
+
+        不学习：这是机器按模板重算，不是用户亲手标注的命名习惯，喂给学习会污染格式库。
+        只在已归档时动文件；待审核的还在收件区，等确认归档时再取名。
+        """
+        if doc.status != STATUS_ARCHIVED:
+            return None
+        from backend.models import Category
+        from backend.utils.fs import unique_filename as _u
+
+        src = Path(doc.current_path or doc.original_path)
+        cat = db.get(Category, doc.archived_category_id) if doc.archived_category_id else None
+        choice = naming.resolve_choice(db, doc.document_type)
+        new_name = render_name(choice.pattern, self._fields_map(db, doc), src.suffix,
+                               doc.document_type, cat.path if cat else "", datetime.now(),
+                               Path(doc.original_filename).stem)
+        if new_name == src.name:
+            return None
+        target = _u(src.parent, safe_filename(new_name, src.suffix))
+        old = str(src)
+        place_file(src, target)
+        doc.current_path = str(target)
+        doc.current_filename = target.name
+        log_operation(db, "rename", document_id=doc.id, old_path=old, new_path=str(target),
+                      detail="字段修正后按模板重算文件名")
+        db.commit()
         return target.name
 
     @staticmethod
@@ -387,15 +428,19 @@ class Pipeline:
         return (db.query(Category).filter(Category.name == name).first()
                 or db.query(Category).filter(Category.path.like(f"%{name}%")).first())
 
-    def _set_field(self, db: Session, doc_id: int, name: str, value: str, source: str, conf: float) -> None:
+    def _set_field(self, db: Session, doc_id: int, name: str, value: str, source: str, conf: float,
+                   evidence: dict | None = None) -> None:
         f = db.query(DocumentField).filter(DocumentField.document_id == doc_id,
                                            DocumentField.name == name).first()
         if f:
             if f.source == "manual" and source != "manual":
                 return   # 人工填过的值优先：重新识别不该把用户手工修正冲回规则值
             f.value, f.source, f.confidence = value[:500], source, conf
+            # 出处跟着值走：换成 AI 值却留着上一轮的规则出处，比没有出处更误导
+            f.evidence = evidence or {}
         else:
-            db.add(DocumentField(document_id=doc_id, name=name, value=value[:500], source=source, confidence=conf))
+            db.add(DocumentField(document_id=doc_id, name=name, value=value[:500], source=source,
+                                 confidence=conf, evidence=evidence or {}))
 
     def _fields_map(self, db: Session, doc: Document) -> dict:
         """直接查库：同一 session 里刚写入的字段不会自动进 doc.fields 关系缓存，
@@ -438,6 +483,13 @@ class Pipeline:
         if not files:
             return None
         return self._launch(db, files, "retry", "retry")
+
+
+def _norm_path(raw: str | Path) -> str:
+    try:
+        return os.path.normcase(str(Path(raw).resolve()))
+    except OSError:
+        return os.path.normcase(str(raw))
 
 
 def _mime(ftype: str) -> str:

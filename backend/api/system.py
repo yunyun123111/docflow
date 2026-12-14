@@ -107,6 +107,7 @@ def components(db: Session = Depends(get_db)):
         "email": email_ingest.get_status(),
         "recon": recon_status,
         "pipeline_running": pipeline.has_running(),
+        "keep_original_files": settings.KEEP_ORIGINAL_FILES,
         "active_job": ({"id": job.id, "kind": job.kind, "processed": job.processed,
                         "total": job.total, "failed": job.failed, "message": (job.message or "")[:120]}
                        if job else None),

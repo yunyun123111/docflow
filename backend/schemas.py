@@ -135,6 +135,7 @@ class SettingsIn(BaseModel):
     w_keyword: float | None = None
     w_ai: float | None = None
     allow_overwrite: bool | None = None
+    keep_original_files: bool | None = None
     recycle_retention_days: int | None = None
     max_workers: int | None = None
     max_upload_mb: int | None = None
@@ -190,6 +191,7 @@ class LedgerCreateRequest(BaseModel):
 class ReconRunRequest(BaseModel):
     ledger_id: int | None = None
     source: str = "auto"          # auto | ledger | archive
+    as_of: str | None = None      # 对账截止日 YYYY-MM-DD；空=今天
 
 
 class BundleCreateRequest(BaseModel):

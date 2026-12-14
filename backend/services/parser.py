@@ -28,6 +28,18 @@ class ParseResult:
     pages: int = 0
     ocr_used: bool = False
     warnings: list[str] = field(default_factory=list)
+    # 每页正文在 text 里的起始偏移：字段证据的字符偏移靠它换算成页码。
+    # 空列表表示这份文件没有页的概念（Excel/纯文本），不猜页码。
+    page_starts: list[int] = field(default_factory=list)
+
+
+def page_at(page_starts: list[int], offset: int) -> int | None:
+    """字符偏移 → 页码（1 起）；没有页映射时返回 None。"""
+    from bisect import bisect_right
+
+    if not page_starts or offset < 0:
+        return None
+    return bisect_right(page_starts, offset) or None
 
 
 def parse_file(path: Path) -> ParseResult:
@@ -61,39 +73,75 @@ def _parse_pdf(path: Path) -> ParseResult:
     from backend.config import settings
 
     out: list[str] = []
+    page_starts: list[int] = []
+    used = 0
     ocr_pages = 0
     ocr_skipped = 0
+    ocr_empty = 0
+    ocr_unavailable = 0
+    low_quality_pages = 0
     max_ocr = max(0, int(settings.OCR_MAX_PAGES))
     with fitz.open(fs_path(path)) as doc:
         for page in doc:
+            page_starts.append(used)
             t = page.get_text("text").strip()
-            if len(t) < 20 and OCR_AVAILABLE():
-                if ocr_pages < max_ocr:
-                    r = ocr_page_image(page)
-                    if r:
-                        out.append(r)
-                        ocr_pages += 1
-                        continue
+            piece = t
+            if len(t) < 20:
+                if OCR_AVAILABLE():
+                    if ocr_pages < max_ocr:
+                        r = ocr_page_image(page)
+                        if r:
+                            piece = r
+                            ocr_pages += 1
+                            from backend.services import ocr as ocr_service
+
+                            q = ocr_service.take_quality()
+                            if q and q.get("avg_score", 1.0) < float(settings.OCR_WARN_SCORE):
+                                low_quality_pages += 1
+                        else:
+                            ocr_empty += 1
+                    else:
+                        ocr_skipped += 1
                 else:
-                    ocr_skipped += 1
-            out.append(t)
+                    # 扫描页没有文字层、OCR 又没开：从前静默返回空文本，界面上看起来
+                    # 像「识别成功但没字段」。必须明说一个字都没读出来以及为什么。
+                    ocr_unavailable += 1
+            out.append(piece)
+            used += len(piece) + 1      # +1 是 join 用的换行
         pages = doc.page_count
-    res = ParseResult(text="\n".join(out), pages=pages, ocr_used=ocr_pages > 0)
+    res = ParseResult(text="\n".join(out), pages=pages, ocr_used=ocr_pages > 0,
+                      page_starts=page_starts)
     if ocr_pages:
         res.warnings.append(f"{ocr_pages}/{pages} 页由 OCR 识别")
     if ocr_skipped:
         res.warnings.append(f"已达 OCR 页数上限（{max_ocr} 页），跳过 {ocr_skipped} 页扫描识别")
+    if ocr_unavailable:
+        res.warnings.append(f"{ocr_unavailable} 页为扫描件（无文字层），但 OCR 未启用，未识别到任何文字")
+    if ocr_empty:
+        res.warnings.append(f"{ocr_empty} 页 OCR 未产出文字（引擎缺失或初始化失败），请到设置页检查 OCR")
+    if low_quality_pages:
+        res.warnings.append(f"{low_quality_pages} 页 OCR 平均置信度低于 "
+                            f"{settings.OCR_WARN_SCORE}，识别质量差，字段可能不准")
     return res
 
 
 def _parse_word(path: Path) -> ParseResult:
     import docx
 
+    if path.suffix.lower() == ".doc":
+        # python-docx 读不了旧二进制 .doc；给出可操作的提示而不是一个看不懂的异常
+        raise ValueError("旧版 .doc 无法直接解析，请先用 Word/WPS 另存为 .docx 再整理")
     d = docx.Document(fs_path(path))
     parts = [p.text for p in d.paragraphs if p.text.strip()]
     for table in d.tables:
         for row in table.rows:
             parts.append("\t".join(c.text.strip() for c in row.cells))
+    # 合同号/日期常写在页眉页脚，只读正文会漏
+    for section in d.sections:
+        for hf in (section.header, section.footer):
+            for p in hf.paragraphs:
+                if p.text.strip():
+                    parts.append(p.text)
     return ParseResult(text="\n".join(parts), pages=1)
 
 
@@ -127,8 +175,10 @@ def OCR_AVAILABLE() -> bool:
 
 
 def ocr_page_image(page) -> str:
+    from backend.config import settings
     from backend.services.ocr import ocr_pixmap
     import fitz
 
-    pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
+    scale = max(1.0, float(settings.OCR_DPI) / 72.0)
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
     return ocr_pixmap(pix)

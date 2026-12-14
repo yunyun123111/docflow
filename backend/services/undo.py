@@ -10,8 +10,9 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
+from backend.config import settings
 from backend.models import Document, OperationLog, STATUS_NEED_REVIEW, STATUS_RECYCLED
-from backend.services.archive import move_file, log_operation
+from backend.services.archive import log_operation, move_file, should_preserve_source
 from backend.utils.fs import unique_filename
 from backend.utils.logger import get_logger
 
@@ -41,8 +42,12 @@ def undo_document(db: Session, doc: Document) -> int:
         src, dst = Path(row.new_path), Path(row.old_path)
         if not src.is_file():
             raise UndoError(f"当前文件不存在，无法撤销: {src}")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        target = unique_filename(dst.parent, dst.name) if dst.exists() and target_needs_new_name(src, dst) else dst
+        if should_preserve_source(dst):
+            settings.inbox_root.mkdir(parents=True, exist_ok=True)
+            target = unique_filename(settings.inbox_root, dst.name)
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            target = unique_filename(dst.parent, dst.name) if dst.exists() and target_needs_new_name(src, dst) else dst
         move_file(src, target)
         row.undone_at = datetime.now()
         doc.current_path = str(target)

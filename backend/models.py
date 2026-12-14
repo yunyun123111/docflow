@@ -122,6 +122,8 @@ class Document(Base):
     archived_category_id: Mapped[int | None] = mapped_column(ForeignKey("categories.id", ondelete="SET NULL"))
     confidence: Mapped[float | None] = mapped_column(Float)
     confidence_detail: Mapped[dict | None] = mapped_column(JSON)
+    # 解析/OCR 告警（页数上限截断、识别质量差…）。不落地不上界面，截断看起来就像干净的成功。
+    parse_warnings: Mapped[list | None] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(String(20), default=STATUS_PENDING, index=True)
     has_seal: Mapped[bool | None] = mapped_column(Boolean)
     error: Mapped[str] = mapped_column(Text, default="")
@@ -142,6 +144,9 @@ class DocumentField(Base):
     value: Mapped[str] = mapped_column(String(512), default="", index=True)
     source: Mapped[str] = mapped_column(String(16), default="rule")          # rule | ai | manual | sample
     confidence: Mapped[float] = mapped_column(Float, default=0.8)
+    # 取数出处：{kind, where, start, end, snippet, page, candidates[]}。
+    # 没有它，用户看不出这个值是从哪句话来的，也就无法判断该不该信、该改哪个。
+    evidence: Mapped[dict | None] = mapped_column(JSON)
     document: Mapped[Document] = relationship(back_populates="fields")
     __table_args__ = (UniqueConstraint("document_id", "name"),)
 
@@ -308,6 +313,7 @@ class ReconRun(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     ledger_id: Mapped[int | None] = mapped_column(Integer)
     source: Mapped[str] = mapped_column(String(12), default="ledger")   # ledger | archive
+    as_of: Mapped[str] = mapped_column(String(10), default="")           # 对账截止日 YYYY-MM-DD
     status: Mapped[str] = mapped_column(String(16), default="running")
     total_rows: Mapped[int] = mapped_column(Integer, default=0)
     total_docs: Mapped[int] = mapped_column(Integer, default=0)

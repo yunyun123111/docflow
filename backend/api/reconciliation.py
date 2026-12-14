@@ -74,16 +74,17 @@ def delete_ledger(ledger_id: int, db: Session = Depends(get_db)):
 def run(req: ReconRunRequest, db: Session = Depends(get_db)):
     """source=auto 有台账用台账、没台账自动转档案库自对账。"""
     try:
-        r = svc.run_reconciliation(db, req.ledger_id, req.source)
+        r = svc.run_reconciliation(db, req.ledger_id, req.source, req.as_of)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return {"run_id": r.id, "counts": r.counts, "total_rows": r.total_rows,
-            "total_docs": r.total_docs, "source": r.source}
+            "total_docs": r.total_docs, "source": r.source, "as_of": r.as_of}
 
 
 @router.get("/runs")
 def runs(limit: int = 20, db: Session = Depends(get_db)):
     return [{"id": r.id, "status": r.status, "counts": r.counts, "source": r.source,
+             "as_of": r.as_of,
              "total_rows": r.total_rows, "total_docs": r.total_docs,
              "started_at": r.started_at.isoformat(timespec="seconds"),
              "finished_at": r.finished_at.isoformat(timespec="seconds") if r.finished_at else None}

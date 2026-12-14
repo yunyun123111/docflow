@@ -48,6 +48,7 @@ def _brief(d: Document) -> dict:
         "processed_at": d.processed_at.isoformat(timespec="seconds") if d.processed_at else None,
         "archived_at": d.archived_at.isoformat(timespec="seconds") if d.archived_at else None,
         "error": d.error[:200] if d.error else "",
+        "parse_warnings": d.parse_warnings or [],
         "file_exists": not doc_file_missing(d),
     }
 
@@ -144,7 +145,7 @@ def get_document(doc_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, "文档不存在")
     out = _brief(doc)
     out["fields"] = [{"name": f.name, "value": f.value, "source": f.source,
-                      "confidence": f.confidence} for f in doc.fields]
+                      "confidence": f.confidence, "evidence": f.evidence or {}} for f in doc.fields]
     text_row = db.get(DocumentText, doc_id)
     body = text_row.text if text_row else ""
     out["text_preview"] = body[:4000]
@@ -160,7 +161,26 @@ def get_document(doc_id: int, db: Session = Depends(get_db)):
     if doc.suggested_category_id:
         cat = db.get(Category, doc.suggested_category_id)
         out["suggested_category_path"] = cat.path if cat else ""
+    out["naming"] = _naming_info(db, doc)
     return out
+
+
+def _naming_info(db: Session, doc: Document) -> dict:
+    """当前模板会取什么名字、每一段为什么是空的——让用户改名之前先看见结果。"""
+    from backend.services import naming as naming_service
+
+    fields_map = {f.name: (f.value, f.confidence) for f in doc.fields}
+    cat_id = doc.archived_category_id or doc.suggested_category_id
+    cat = db.get(Category, cat_id) if cat_id else None
+    cat_path = cat.path if cat else ""
+    ext = Path(doc.current_path or doc.original_path or "").suffix
+    original = Path(doc.original_filename or "").stem
+    choice = naming_service.resolve_choice(db, doc.document_type)
+    return {"pattern": choice.pattern, "source": choice.source,
+            "preview": naming_service.render_name(choice.pattern, fields_map, ext,
+                                                  doc.document_type, cat_path, original=original),
+            "explain": naming_service.explain(choice.pattern, fields_map, doc.document_type,
+                                              cat_path, original=original)}
 
 
 @router.get("/{doc_id}/preview")
@@ -215,6 +235,7 @@ def patch_document(doc_id: int, req: DocumentPatchRequest, db: Session = Depends
             f.value = value[:500]
             f.source = "manual"
             f.confidence = 1.0
+            f.evidence = {}   # 值已被人工改写，原来的出处不再对应这个值
         else:
             db.add(DocumentField(document_id=doc_id, name=name[:80], value=value[:500],
                                  source="manual", confidence=1.0))
@@ -222,6 +243,9 @@ def patch_document(doc_id: int, req: DocumentPatchRequest, db: Session = Depends
         pipeline.rename(db, doc, req.filename)
     db.commit()
     if req.fields or req.document_type is not None or req.suggested_category_id is not None:
+        if req.fields and not req.filename:
+            # 改对了合同号/日期，归档名要跟着重算，否则文件名留着错的旧值
+            pipeline.rerender_name(db, doc)
         try:
             from backend.services import bundles as bundle_service
 

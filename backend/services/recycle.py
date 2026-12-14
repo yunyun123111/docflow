@@ -14,7 +14,9 @@ from backend.config import settings
 from backend.models import (
     Document, RecycleItem, DocumentText, STATUS_ARCHIVED, STATUS_FAILED, STATUS_RECYCLED,
 )
-from backend.services.archive import FileOpError, log_operation, move_file, os_remove
+from backend.services.archive import (
+    FileOpError, log_operation, move_file, os_remove, place_file, should_preserve_source,
+)
 from backend.utils.fs import unique_filename
 from backend.utils.logger import get_logger
 
@@ -53,11 +55,12 @@ def to_recycle(db: Session, doc: Document, reason: str = "手动删除") -> Recy
     now = datetime.now()
     src = find_file(doc)
     target: Path | None = None
+    copied = False
     if src is not None:
         target_dir = Path(settings.recycle_root, now.strftime("%Y"), now.strftime("%m"))
         target = unique_filename(target_dir, f"{now.strftime('%d_%H%M%S')}_{src.name}")
         try:
-            move_file(src, target, allow_overwrite=False)
+            _, copied = place_file(src, target, allow_overwrite=False)
         except FileOpError as e:
             raise RecycleError(str(e)) from e
     else:
@@ -65,6 +68,8 @@ def to_recycle(db: Session, doc: Document, reason: str = "手动删除") -> Recy
         logger.warning("文档 %s 的磁盘文件不存在，按“仅清理记录”移入回收站: %s", doc.id, src)
     old = str(src)
     note = "" if target is not None else MISSING_NOTE
+    if copied:
+        note = f"{note}（原文件保留）"
     if target is not None:
         # 路径跟着文件走，否则回收站里的预览/缩略图会指向已搬走的旧路径（404）；
         # current_filename 保留原名，回收站内部名（日期前缀）不该露到界面上。
@@ -102,8 +107,12 @@ def restore(db: Session, item: RecycleItem) -> Document | None:
     if not src.is_file():
         raise RecycleError("回收站文件已丢失（可能被外部清理）；可直接彻底删除清理记录")
     dst = Path(item.original_path)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    target = unique_filename(dst.parent, dst.name) if dst.exists() else dst
+    if should_preserve_source(dst):
+        settings.inbox_root.mkdir(parents=True, exist_ok=True)
+        target = unique_filename(settings.inbox_root, dst.name)
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        target = unique_filename(dst.parent, dst.name) if dst.exists() else dst
     move_file(src, target)
     doc = db.get(Document, item.document_id) if item.document_id else None
     if doc:

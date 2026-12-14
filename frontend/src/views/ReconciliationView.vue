@@ -27,6 +27,21 @@ const TYPE_LABEL: any = {
   payment_mismatch: '凭证与台账不符',
   amount_mismatch: '金额不符', extra_doc: '文档无台账', date_suspect: '日期可疑',
   seal_missing: '疑似缺章',
+  insufficient_data: '数据不足', not_yet_due: '账期未到',
+}
+const MATCH_LABEL: any = {
+  contract_no: '编号确证', contract_no_short: '短号兼容',
+  name_amount: '名称+金额猜', none: '无匹配',
+}
+function matchLabel(d: any) {
+  const m = d.detail?.match_method
+  if (!m) return '—'
+  const base = MATCH_LABEL[m] || m
+  return m === 'name_amount' ? `${base} ${Math.round((d.detail?.match_confidence || 0) * 100)}%` : base
+}
+function matchTagType(d: any) {
+  const m = d.detail?.match_method
+  return m === 'contract_no' ? 'success' : m === 'contract_no_short' ? '' : m === 'name_amount' ? 'warning' : 'info'
 }
 const PAY_TYPES = ['missing_payment', 'payment_shortfall', 'payment_mismatch']
 const SEV_TYPE: any = { error: 'danger', warn: 'warning', info: 'info' }
@@ -287,6 +302,11 @@ onActivated(loadAll)
             <el-table-column prop="customer" label="客户" width="150" show-overflow-tooltip />
             <el-table-column prop="expected" label="期望" width="120" />
             <el-table-column prop="actual" label="实际" show-overflow-tooltip />
+            <el-table-column label="匹配" width="104" align="center">
+              <template #default="{ row }">
+                <el-tag size="small" effect="plain" :type="matchTagType(row)">{{ matchLabel(row) }}</el-tag>
+              </template>
+            </el-table-column>
             <el-table-column label="依据" width="74" align="center">
               <template #default="{ row }">
                 <el-button size="small" text type="primary" @click="openEvidence(row)">依据</el-button>

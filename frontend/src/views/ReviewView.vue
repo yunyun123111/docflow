@@ -4,6 +4,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch
 import http from '../api/client'
 import DocPreview from '../components/DocPreview.vue'
 import { useResponsive } from '../composables/useResponsive'
+import { fieldSourceText } from '../utils/labels'
 
 /**
  * 人工审核：左边队列（按不确定度排序）、中间原件预览、右边判定面板。
@@ -162,9 +163,56 @@ async function loadSuggestions() {
 async function saveField(row: any) {
   const fields: Record<string, string> = {}
   fields[row.name] = row.value
-  await http.patch(`/documents/${detail.value.id}`, { fields })
+  const updated = await http.patch(`/documents/${detail.value.id}`, { fields })
+  // 用后端返回覆盖本地字段：来源/置信度/出处必须跟着改。
+  // 留着旧的「规则 93%」配一个人工改过的值，比没有出处更误导。
+  if (updated?.fields) detail.value.fields = updated.fields
   ElMessage.success('字段已修正')
 }
+
+function confPct(v?: number | null): string {
+  return v == null ? '—' : `${Math.round(v * 100)}%`
+}
+
+function confClass(v?: number | null): string {
+  if (v == null) return ''
+  return v >= 0.85 ? '' : v >= 0.6 ? 'mid' : 'low'
+}
+
+/** 落选候选：让用户一键改用系统考虑过的另一个值，而不是自己重新读原件。 */
+function altCandidates(f: any): any[] {
+  const seen = new Set<string>([f.value])
+  const out: any[] = []
+  for (const c of f.evidence?.candidates || []) {
+    if (!c?.value || seen.has(c.value)) continue
+    seen.add(c.value)
+    out.push(c)
+    if (out.length >= 3) break
+  }
+  return out
+}
+
+async function useCandidate(f: any, c: any) {
+  f.value = c.value
+  await saveField(f)
+}
+
+const NAMING_SKIP_CN: Record<string, string> = {
+  no_doc_date: '未识别到文档日期，已跳过（不会冒充整理当天）',
+  low_confidence: '置信度太低，未入名',
+  missing: '未识别到该字段，已跳过',
+  unknown: '未知占位符，按空处理',
+}
+
+function skipReason(reason: string): string {
+  return NAMING_SKIP_CN[reason] || reason
+}
+
+const skippedSegments = computed(() =>
+  (detail.value?.naming?.explain || []).filter((s: any) => !s.value))
+
+const namingPreview = computed(() =>
+  pick.value.filename || detail.value?.naming?.preview || '')
 
 function onKey(e: KeyboardEvent) {
   const t = e.target as HTMLElement
@@ -250,6 +298,18 @@ onActivated(loadQueue)
             </el-form-item>
           </el-form>
 
+          <div v-if="detail?.naming" class="naming-box">
+            <div class="muted hint">按当前模板将命名为</div>
+            <div class="mono naming-preview">{{ namingPreview }}</div>
+            <div v-for="s in skippedSegments" :key="s.token" class="muted hint naming-skip">
+              {{ '{' + s.token + '}' }}：{{ skipReason(s.reason) }}
+            </div>
+          </div>
+
+          <div v-if="(detail?.parse_warnings || []).length" class="warn-box">
+            <div v-for="(w, i) in detail.parse_warnings" :key="i" class="warn-line">⚠ {{ w }}</div>
+          </div>
+
           <div class="conf-box">
             <div>置信度 <b class="mono">{{ activeDoc.confidence != null ? Math.round(activeDoc.confidence * 100) + '%' : '—' }}</b></div>
             <div class="muted hint">{{ why(activeDoc) }}</div>
@@ -259,10 +319,24 @@ onActivated(loadQueue)
 
           <el-collapse v-model="panel">
             <el-collapse-item title="识别字段（可直接修正）" name="fields">
-              <div v-for="f in detail?.fields || []" :key="f.name" class="field-row">
-                <span class="muted">{{ f.name }}</span>
-                <el-input v-model="f.value" size="small" @change="saveField(f)" />
-                <el-tag size="small" effect="plain">{{ f.source }}</el-tag>
+              <div v-for="f in detail?.fields || []" :key="f.name" class="field-item">
+                <div class="field-row">
+                  <span class="muted">{{ f.name }}</span>
+                  <el-input v-model="f.value" size="small" @change="saveField(f)" />
+                  <el-tag size="small" effect="plain">{{ fieldSourceText(f.source) }}</el-tag>
+                </div>
+                <div class="field-meta">
+                  <span class="conf" :class="confClass(f.confidence)">{{ confPct(f.confidence) }}</span>
+                  <span v-if="f.evidence?.page" class="muted">第{{ f.evidence.page }}页</span>
+                  <span v-if="f.evidence?.snippet" class="snippet" :title="f.evidence.snippet">{{ f.evidence.snippet }}</span>
+                  <span v-else-if="f.source === 'manual'" class="muted">人工填写，无自动出处</span>
+                  <span v-else class="muted">无出处（旧记录，重新识别后补齐）</span>
+                </div>
+                <div v-if="altCandidates(f).length" class="cands">
+                  <span class="muted">还考虑过</span>
+                  <button v-for="c in altCandidates(f)" :key="c.value" type="button" class="cand"
+                          :title="c.snippet || ''" @click="useCandidate(f, c)">{{ c.value }}</button>
+                </div>
               </div>
               <div v-if="!(detail?.fields || []).length" class="muted hint">没有识别到字段</div>
             </el-collapse-item>
@@ -347,7 +421,25 @@ onActivated(loadQueue)
 .decide :deep(.decide-body) { padding: 10px 12px; overflow: auto; }
 .conf-box { border: 1px dashed var(--df-line); border-radius: 8px; padding: 8px 10px; margin: 6px 0 10px;
   display: flex; flex-direction: column; gap: 6px; }
+.naming-box { border: 1px dashed var(--df-line); border-radius: 8px; padding: 8px 10px; margin: 0 0 10px;
+  display: flex; flex-direction: column; gap: 4px; }
+.naming-preview { font-size: 12.5px; word-break: break-all; color: var(--el-text-color-primary); }
+.naming-skip { font-size: 11.5px; }
+.warn-box { border: 1px solid var(--el-color-warning-light-5); background: var(--el-color-warning-light-9);
+  border-radius: 8px; padding: 6px 10px; margin: 0 0 10px; display: flex; flex-direction: column; gap: 2px; }
+.warn-line { color: var(--el-color-warning); font-size: 11.5px; }
 .field-row { display: grid; grid-template-columns: 84px minmax(0, 1fr) 58px; gap: 6px; align-items: center; margin-bottom: 6px; }
+.field-item { padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px dashed var(--df-line); }
+.field-item:last-child { border-bottom: none; margin-bottom: 0; }
+.field-meta { display: flex; align-items: baseline; gap: 6px; padding-left: 90px; font-size: 11.5px; min-width: 0; }
+.field-meta .snippet { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--el-text-color-secondary); }
+.conf.mid { color: var(--el-color-warning); }
+.cands { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding-left: 90px; margin-top: 4px; font-size: 11.5px; }
+.cand { border: 1px solid var(--df-line); background: var(--df-well); color: var(--el-text-color-regular);
+  border-radius: 6px; padding: 1px 6px; cursor: pointer; font-size: 11.5px; max-width: 160px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cand:hover { border-color: var(--el-color-primary); color: var(--el-color-primary); }
 .ops { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .op-btns { display: flex; gap: 8px; flex-wrap: wrap; }
 .kbd-tip { margin-top: 8px; text-align: center; }

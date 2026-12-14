@@ -19,9 +19,10 @@ import re
 import threading
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from sqlalchemy import case
 from sqlalchemy.orm import Session
 
 from backend.config import settings
@@ -31,6 +32,7 @@ from backend.models import (
 from backend.services import bundles as bundle_service
 from backend.services.fields import (
     FIELD_AMOUNT, FIELD_CONTRACT_NO, FIELD_COUNTERPARTY, FIELD_DATE,
+    _DATE_COMPACT_RE, _DATE_RE, _valid_ymd,
 )
 from backend.utils.logger import get_logger
 
@@ -49,11 +51,19 @@ HEADER_ALIASES = {
                "结算金额", "发票金额"],
     "sign_date": ["签订日期", "签约日期", "签署日期", "合同日期", "日期",
                   "付款日期", "到账日期", "回款日期", "收款日期", "结算日期"],
+    # 合同额列是「这是一张合同台账」的决定性证据。两字「金额」不算——回款表里它就叫做金额。
+    "contract_amount": ["合同金额", "签约金额", "合同总价", "合同价款", "总价", "价款"],
+    # 判表类型用的签订日期列：必须严格，裸「日期」会让结算明细表被误判成合同台账。
+    "sign_date_only": ["签订日期", "签约日期", "签署日期", "合同日期"],
+    # 读合同行签订日期用的列：可以是裸「日期」，但绝不能是到账/付款日期——
+    # 拿回款日期当签订日期，日期可疑检查就变成「发票日期早于到账日期」，毫无意义。
+    "contract_sign_date": ["签订日期", "签约日期", "签署日期", "合同日期", "日期"],
     "direction": ["业务类别", "方向", "购销类型", "类型"],
     "settlement_total": ["结算金额", "已结算金额", "结算合计"],
     "received_total": ["回款金额", "已回款金额", "累计回款", "收款金额",
                        "付款金额", "已付款金额", "累计付款", "到账金额", "实收金额", "已收金额"],
     "contract_name": ["合同名称", "项目名称", "标的"],
+    "term_days": ["账期", "账期天数", "付款账期", "付款期限", "信用期", "结算账期"],
 }
 
 SHEET_KIND_HINTS = {
@@ -77,14 +87,41 @@ def norm_no(v) -> str:
 
 
 def contract_variants(v) -> set[str]:
+    """合同号的强身份：完整归一化号。
+
+    从前还额外产出裸数字尾号（"20260236"），于是 XS202608001（销售）与 CG202608001
+    （采购）共享身份被认成同一笔业务；台账回款按变体累加时，两笔不同合同的到账金额
+    还会被加到一起。短号兼容改由 same_contract 显式承担，并要求系列前缀不冲突。
+    """
     base = norm_no(v)
-    out = set()
-    if base:
-        out.add(base)
-        m = re.search(r"(\d{6,})", base)
-        if m:
-            out.add(m.group(1))
-    return out
+    return {base} if base else set()
+
+
+def _tail(key: str) -> str:
+    m = re.search(r"(\d{6,})", key or "")
+    return m.group(1) if m else ""
+
+
+def _prefix(key: str) -> str:
+    return re.sub(r"\d", "", key or "")
+
+
+def same_contract(a, b) -> bool:
+    """两个号是否指同一笔业务：完整号相等，或尾号相等且系列前缀不冲突。
+
+    台账写短号、档案写全号是真实存在的写法，这条召回要保留；但 XS 与 CG 前缀冲突时
+    绝不能因为尾号相同就合并。一侧是纯数字短号（无前缀）视为兼容。
+    """
+    ka, kb = norm_no(a), norm_no(b)
+    if not ka or not kb:
+        return False
+    if ka == kb:
+        return True
+    ta, tb = _tail(ka), _tail(kb)
+    if not ta or ta != tb:
+        return False
+    pa, pb = _prefix(ka), _prefix(kb)
+    return not pa or not pb or pa == pb
 
 
 def to_decimal(v) -> float | None:
@@ -96,16 +133,37 @@ def to_decimal(v) -> float | None:
         return None
 
 
+def _to_int(v) -> int:
+    try:
+        return int(float(str(v).strip()))
+    except (ValueError, TypeError):
+        return 0
+
+
 def to_date(v) -> str:
     if v is None:
         return ""
     if isinstance(v, (datetime, date)):
         return v.strftime("%Y-%m-%d") if isinstance(v, datetime) else v.isoformat()
     s = str(v).strip()
-    m = re.search(r"(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})", s)
-    if m:
-        return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    for m in _DATE_RE.finditer(s):
+        if _valid_ymd(*m.groups()):
+            return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    for m in _DATE_COMPACT_RE.finditer(s):
+        if _valid_ymd(*m.groups()):
+            return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
     return ""
+
+
+def _due_date(sign_date: str, term_days: int) -> str:
+    """付款到期日 = 签订日 + 账期天数；无签订日或无账期概念时返回空。"""
+    if not sign_date or term_days <= 0:
+        return ""
+    try:
+        y, m, d = (int(x) for x in sign_date.split("-"))
+        return (date(y, m, d) + timedelta(days=term_days)).isoformat()
+    except ValueError:
+        return ""
 
 
 def amount_close(a: float | None, b: float | None) -> bool:
@@ -171,17 +229,20 @@ def _detect_sheet_kind(headers: list[str]) -> str | None:
     text = "|".join(norm_text(h) for h in headers)
     has_no = _find_col(headers, "contract_no") is not None
     has_amount = _find_col(headers, "amount") is not None
-    has_received = _find_col(headers, "received_total") is not None
-    if has_no and has_amount and not has_received:
-        if any(k in text for k in ("回款", "收款", "到账")):
-            return "payment"
-        if any(k in text for k in ("结算",)):
-            return "settlement"
+    # 合同额列或签订日期列存在 → 这就是合同台账，带「已回款金额」汇总列也不改变性质。
+    # 从前要求「没有回款列」才认合同表，于是最常见的带汇总列台账被判成回款表，合同行
+    # 一条都读不到，上传还报「未识别到合同台账工作表（需含合同编号/金额等表头）」——
+    # 用户明明有这两列，错误信息把人指向完全错误的方向。
+    decisive = (_find_col(headers, "contract_amount") is not None
+                or _find_col(headers, "sign_date_only") is not None)
+    if has_no and has_amount and decisive:
         return "contract"
-    if any(k in text for k in ("回款", "收款", "到账")):
+    if any(k in text for k in ("回款", "收款", "到账", "付款")):
         return "payment"
     if any(k in text for k in ("结算", "发票")):
         return "settlement"
+    if has_no and has_amount:
+        return "contract"
     return None
 
 
@@ -231,11 +292,12 @@ def read_ledger_file(path: str | Path, sheet_map: dict | None = None) -> dict:
                     "customer": str(cell("customer") or "").strip(),
                     "our_entity": str(cell("our_entity") or "").strip(),
                     "amount": to_decimal(cell("amount")),
-                    "sign_date": to_date(cell("sign_date")),
+                    "sign_date": to_date(cell("contract_sign_date")),
                     "direction": str(cell("direction") or "").strip(),
                     "settlement_total": to_decimal(cell("settlement_total")),
                     "received_total": to_decimal(cell("received_total")),
                     "name": str(cell("contract_name") or "").strip(),
+                    "term_days": _to_int(cell("term_days")),
                 })
             else:
                 entry = {
@@ -257,21 +319,35 @@ def save_ledger(db: Session, name: str, path: str, parsed: dict, sheet_map: dict
     db.flush()
     settle_by_no: dict[str, float] = {}
     pay_by_no: dict[str, float] = {}
+    # 按完整号归集：从前按变体（含裸数字尾号）累加，XS 与 CG 同号尾的两笔业务
+    # 到账金额会被加进同一个桶，合同行再按集合迭代顺序取用，金额时对时错。
     for r in parsed["settlement"]:
-        for v in contract_variants(r["contract_no"]):
-            settle_by_no[v] = settle_by_no.get(v, 0) + (r["amount"] or 0)
+        k = norm_no(r["contract_no"])
+        if k:
+            settle_by_no[k] = settle_by_no.get(k, 0) + (r["amount"] or 0)
     for r in parsed["payment"]:
-        for v in contract_variants(r["contract_no"]):
-            pay_by_no[v] = pay_by_no.get(v, 0) + (r["amount"] or 0)
+        k = norm_no(r["contract_no"])
+        if k:
+            pay_by_no[k] = pay_by_no.get(k, 0) + (r["amount"] or 0)
+
+    def _sum_for(table: dict[str, float], cno: str) -> float | None:
+        """先按完整号取；取不到再按短号兼容，且必须唯一命中，否则宁可不用。"""
+        key = norm_no(cno)
+        if key in table:
+            return table[key]
+        hits = [v for k, v in table.items() if same_contract(key, k)]
+        return hits[0] if len(hits) == 1 else None
+
     for r in parsed["contract"]:
-        variants = contract_variants(r["contract_no"])
-        st = next((settle_by_no[v] for v in variants if v in settle_by_no), r["settlement_total"])
-        pr = next((pay_by_no[v] for v in variants if v in pay_by_no), r["received_total"])
+        st = _sum_for(settle_by_no, r["contract_no"])
+        pr = _sum_for(pay_by_no, r["contract_no"])
         db.add(LedgerRow(
             ledger_id=ledger.id, contract_no=r["contract_no"], customer=r["customer"],
             our_entity=r["our_entity"], direction=r["direction"], amount=r["amount"],
-            sign_date=r["sign_date"], settlement_total=st, received_total=pr,
-            extra={"name": r["name"], "sheet": "contract"},
+            sign_date=r["sign_date"],
+            settlement_total=st if st is not None else r["settlement_total"],
+            received_total=pr if pr is not None else r["received_total"],
+            extra={"name": r["name"], "sheet": "contract", "term_days": r.get("term_days") or 0},
         ))
     db.commit()
     return ledger
@@ -295,11 +371,17 @@ class DocRecord:
 
 @dataclass
 class Matches:
-    """一份台账行（或一份合同）在档案库里找到的证据，按角色分好。"""
+    """一份台账行（或一份合同）在档案库里找到的证据，按角色分好。
+
+    method/confidence 记录「这批证据是怎么匹配上的」：编号确证和按客户名+金额猜的
+    不是一回事，差异行必须带上它，界面才能说清哪条该信、哪条只是怀疑。
+    """
     all: list[DocRecord] = field(default_factory=list)
     settle: list[DocRecord] = field(default_factory=list)
     pay: list[DocRecord] = field(default_factory=list)
     anchors: list[DocRecord] = field(default_factory=list)
+    method: str = "none"        # contract_no | contract_no_short | name_amount | none
+    confidence: float = 0.0
 
     def of_role(self, role: str) -> list[DocRecord]:
         return [d for d in self.all if d.role == role]
@@ -356,20 +438,39 @@ def _split(docs: list[DocRecord]) -> Matches:
 
 
 def match_row(docs: list[DocRecord], row: LedgerRow) -> Matches:
-    """台账行 → 档案库证据。编号通道优先，其次 名称互含+金额。"""
-    matched = _match_by_variants(docs, contract_variants(row.contract_no))
-    if not matched:
-        matched = _match_by_name(docs, row.customer, row.amount)
-    return _split(matched)
+    """台账行 → 档案库证据。编号确证优先，其次短号兼容，最后才是 名称互含+金额 的猜测。"""
+    key = norm_no(row.contract_no)
+    exact = [d for d in docs if key and key in d.variants]
+    if exact:
+        m = _split(exact)
+        m.method, m.confidence = "contract_no", 1.0
+        return m
+    short = [d for d in docs if key and same_contract(key, d.contract_no)]
+    if short:
+        m = _split(short)
+        m.method, m.confidence = "contract_no_short", 0.8
+        return m
+    named = _match_by_name(docs, row.customer, row.amount)
+    m = _split(named)
+    m.method, m.confidence = ("name_amount", 0.5) if named else ("none", 0.0)
+    return m
 
 
-def _match_by_variants(docs: list[DocRecord], variants: set[str]) -> list[DocRecord]:
-    return [d for d in docs if variants & d.variants] if variants else []
+def _match_by_variants(docs: list[DocRecord], contract_no: str) -> list[DocRecord]:
+    """完整号精确命中优先；落空才退到短号兼容（前缀冲突的一律不算）。"""
+    key = norm_no(contract_no)
+    if not key:
+        return []
+    exact = [d for d in docs if key in d.variants]
+    return exact or [d for d in docs if same_contract(key, d.contract_no)]
 
 
 def match_contract(docs: list[DocRecord], contract_no: str) -> Matches:
     """按合同编号取证据（自对账/差异复核用，不做名称兜底）。"""
-    return _split(_match_by_variants(docs, contract_variants(contract_no)))
+    m = _split(_match_by_variants(docs, contract_no))
+    m.method = "contract_no" if m.all else "none"
+    m.confidence = 1.0 if m.all else 0.0
+    return m
 
 
 # ---------------- Matcher ----------------
@@ -390,6 +491,8 @@ class CheckRow:
     our_entity: str = ""
     due_total: float | None = None      # 该收/该付：已结算额优先，退回合同金额
     direction: str = ""                 # sale | purchase | mixed | ""
+    term_days: int = 0                  # 账期（天）：台账列优先，退回配置默认
+    due_date: str = ""                  # 付款到期日 = 签订日 + 账期；空=无账期概念
 
 
 SEVERE_REQUIRED = ("发票", "结算单")
@@ -398,8 +501,23 @@ RECHECKABLE = ("missing_doc", "missing_required", "amount_mismatch", "missing_pa
                "date_suspect", "seal_missing", "payment_mismatch", "payment_shortfall")
 
 
-def _emit(db: Session, run: ReconRun, counts: dict, carried: dict, diff: ReconDiff) -> None:
-    """入库一条差异：命中上一期已处理的 key 就结转标记。"""
+_SEV_DOWNGRADE = {"error": "warn", "warn": "info", "info": "info"}
+
+
+def _emit(db: Session, run: ReconRun, counts: dict, carried: dict, diff: ReconDiff,
+          prov: dict | None = None) -> None:
+    """入库一条差异：命中上一期已处理的 key 就结转标记。
+
+    prov 是匹配依据（method/confidence）。靠客户名+金额猜出来的证据一律降一级严重度并
+    标记 match_weak——把猜测当确证报 error，是「对账模棱两可」的主要来源。
+    """
+    if prov:
+        detail = dict(diff.detail or {})
+        detail.update(prov)
+        if prov.get("match_method") == "name_amount":
+            detail["match_weak"] = True
+            diff.severity = _SEV_DOWNGRADE.get(diff.severity, diff.severity)
+        diff.detail = detail
     old = carried.get(diff.key)
     if old:
         diff.resolved = old.resolved
@@ -419,20 +537,21 @@ def bundle_for_contract(db: Session, contract_no: str) -> Bundle | None:
         b = db.query(Bundle).filter(Bundle.contract_key == key).first()
         if b:
             return b
-    variants = contract_variants(contract_no)
-    if variants:
         for item in (db.query(BundleItem).order_by(BundleItem.bundle_id, BundleItem.id).all()):
-            if variants & contract_variants(item.contract_no):
+            if same_contract(key, item.contract_no):
                 return db.get(Bundle, item.bundle_id)
     return None
 
 
-def bundle_variants(db: Session, bundle: Bundle) -> set:
-    """一个业务包覆盖到的合同号变体：主合同号加上包内条目的各种写法。"""
-    out = set(contract_variants(bundle.contract_key))
-    for item in db.query(BundleItem).filter(BundleItem.bundle_id == bundle.id).all():
-        out |= contract_variants(item.contract_no)
-    return out
+def bundle_covers(db: Session, bundle: Bundle, contract_no: str) -> bool:
+    """这个包是否真的覆盖该合同号：完整号或前缀不冲突的短号都算，撞号的不算。"""
+    key = norm_no(contract_no)
+    if not key:
+        return True
+    if same_contract(key, bundle.contract_key):
+        return True
+    return any(same_contract(key, item.contract_no)
+               for item in db.query(BundleItem).filter(BundleItem.bundle_id == bundle.id).all())
 
 
 def diff_bundle(db: Session, diff: ReconDiff) -> Bundle | None:
@@ -442,11 +561,10 @@ def diff_bundle(db: Session, diff: ReconDiff) -> Bundle | None:
     SQLite 又会复用空出来的主键：光按 id 取包会把差异挂到别的业务上。
     所以先拿合同号验一遍 id 还对不对，对不上就按合同号重新定位。
     """
-    variants = contract_variants(diff.contract_no)
     bid = (diff.detail or {}).get("bundle_id")
     if bid:
         bundle = db.get(Bundle, int(bid))
-        if bundle is not None and (not variants or variants & bundle_variants(db, bundle)):
+        if bundle is not None and bundle_covers(db, bundle, diff.contract_no):
             return bundle
     return bundle_for_contract(db, diff.contract_no)
 
@@ -518,13 +636,24 @@ def _payment_state(*, due: float | None, paid_ledger: float | None,
 
 
 def _payment_checks(db: Session, run: ReconRun, counts: dict, carried: dict, *, row: CheckRow,
-                    m: Matches, bundle_id: int | None, direction: str) -> None:
+                    m: Matches, bundle_id: int | None, direction: str,
+                    prov: dict | None = None, as_of: str = "") -> None:
     """与 _required_diffs 平级：台账模式比账面已收付，自对账模式比包内凭证合计。"""
     due = row.due_total if row.due_total and row.due_total > 0 else None
     if due is None:
         return
     if not (m.anchors or m.settle or m.pay):
         # 档案库里连一份单据都没有：只报 missing_doc，不能凭空追一笔「该收没收到」
+        return
+    # 账期未到：昨天签的合同今天不该报「未回款」。报「未到期」而不是报差异。
+    if row.due_date and as_of and as_of < row.due_date:
+        _emit(db, run, counts, carried, ReconDiff(
+            run_id=run.id, key=diff_key(row.contract_no, "not_yet_due", None),
+            diff_type="not_yet_due", severity="info", contract_no=row.contract_no,
+            customer=row.customer, expected=f"付款到期日 {row.due_date}",
+            actual=f"截止 {as_of} 尚未到期",
+            detail={"bundle_id": bundle_id, "due_date": row.due_date, "as_of": as_of,
+                    "due": due}), prov)
         return
     paid_ledger = row.received_total if row.received_total and row.received_total > 0 else None
     ledger_mode = run.source == "ledger"
@@ -539,12 +668,14 @@ def _payment_checks(db: Session, run: ReconRun, counts: dict, carried: dict, *, 
         severity=st["severity"], contract_no=row.contract_no, customer=row.customer,
         expected=st["expected"][:200], actual=st["actual"][:200],
         detail={"bundle_id": bundle_id, "docs": st["docs"], "due": due,
-                "paid_ledger": paid_ledger, "direction": direction, "gap": st["gap"],
-                "mode": "ledger" if ledger_mode else "archive", "reason": st["state"]}))
+                "paid_ledger": paid_ledger, "paid_docs": sum(d.amount or 0 for d in m.pay),
+                "direction": direction, "gap": st["gap"],
+                "mode": "ledger" if ledger_mode else "archive", "reason": st["state"]}), prov)
 
 
 def _required_diffs(db: Session, run: ReconRun, counts: dict, carried: dict, *, row: CheckRow,
-                    m: Matches, reqs: dict, bundle_id: int | None) -> None:
+                    m: Matches, reqs: dict, bundle_id: int | None,
+                    prov: dict | None = None) -> None:
     """必备单据清单 → 逐角色缺件差异（role 写进 detail，前端据此出上传入口）。"""
     seen: set[str] = set()
     for role in sorted({d.role for d in m.anchors}):
@@ -565,26 +696,30 @@ def _required_diffs(db: Session, run: ReconRun, counts: dict, carried: dict, *, 
                 actual=f"已归档 {len(got)} 份",
                 detail={"required_role": r.required_role, "min_count": r.min_count or 1,
                         "amount_check": bool(r.amount_check), "bundle_id": bundle_id,
-                        "docs": [d.id for d in got]}))
+                        "docs": [d.id for d in got]}), prov)
 
 
 def _check_row(db: Session, run: ReconRun, counts: dict, carried: dict, row: CheckRow,
-               m: Matches, reqs: dict) -> None:
+               m: Matches, reqs: dict, as_of: str = "") -> None:
     """一份业务的全部检查项；台账模式与自对账模式共用，保证口径一致。"""
     b = bundle_for_contract(db, row.contract_no)
     bundle_id = b.id if b else None
     direction = _norm_direction(row.direction) or (b.direction if b else "")
+    prov = {"match_method": m.method, "match_confidence": m.confidence}
+    before = sum(counts.values())
 
     if m.anchors:
         # 有合同锚点：按清单报缺件，不再重复报粗粒度 missing_doc
-        _required_diffs(db, run, counts, carried, row=row, m=m, reqs=reqs, bundle_id=bundle_id)
+        _required_diffs(db, run, counts, carried, row=row, m=m, reqs=reqs, bundle_id=bundle_id,
+                        prov=prov)
     elif not m.settle:
         # 连合同本身都没归档：只能粗粒度提醒，且不能要求附件
         _emit(db, run, counts, carried, ReconDiff(
             run_id=run.id, key=diff_key(row.contract_no, "missing_doc", None),
             diff_type="missing_doc", severity="error", contract_no=row.contract_no,
             customer=row.customer, expected="结算/发票单据", actual="未找到匹配归档文档",
-            detail={"bundle_id": bundle_id, "docs": [], "hint": "档案库中没有该合同的任何单据"}))
+            detail={"bundle_id": bundle_id, "docs": [], "hint": "档案库中没有该合同的任何单据"}),
+            prov)
 
     if m.settle:
         gap = worst_amount_bucket(m, row.amount)
@@ -595,7 +730,7 @@ def _check_row(db: Session, run: ReconRun, counts: dict, carried: dict, row: Che
                 diff_type="amount_mismatch", severity="warn", contract_no=row.contract_no,
                 customer=row.customer, expected=f"{row.amount:.2f}", actual=f"{total:.2f}",
                 detail={"docs": [d.id for d in ds], "files": [d.filename for d in ds],
-                        "doc_type": dtype, "bundle_id": bundle_id}))
+                        "doc_type": dtype, "bundle_id": bundle_id}), prov)
 
     for d in m.settle:
         if d.doc_date and row.sign_date and d.doc_date < row.sign_date:
@@ -604,7 +739,8 @@ def _check_row(db: Session, run: ReconRun, counts: dict, carried: dict, row: Che
                 diff_type="date_suspect", severity="warn", contract_no=row.contract_no,
                 customer=row.customer, document_id=d.id, expected=f"晚于签订日 {row.sign_date}",
                 actual=f"单据日期 {d.doc_date}",
-                detail={"file": d.filename, "sign_date": row.sign_date, "bundle_id": bundle_id}))
+                detail={"file": d.filename, "sign_date": row.sign_date, "bundle_id": bundle_id}),
+                prov)
 
     # 盖章只讲合同本身：旧代码在结算类文档里找 doc_type=="合同"，永远命中不了
     for d in m.anchors:
@@ -613,20 +749,34 @@ def _check_row(db: Session, run: ReconRun, counts: dict, carried: dict, row: Che
                 run_id=run.id, key=diff_key(row.contract_no, "seal_missing", d.id),
                 diff_type="seal_missing", severity="info", contract_no=row.contract_no,
                 customer=row.customer, document_id=d.id, expected="盖章件",
-                actual="未检测到红章", detail={"file": d.filename, "bundle_id": bundle_id}))
+                actual="未检测到红章", detail={"file": d.filename, "bundle_id": bundle_id}), prov)
 
     _payment_checks(db, run, counts, carried, row=row, m=m, bundle_id=bundle_id,
-                    direction=direction)
+                    direction=direction, prov=prov, as_of=as_of)
+
+    # 三态的第三态：一条差异都没报、但又缺判定依据 → 明说「数据不足」，
+    # 不让界面把「没法判断」显示成「无差异 ✓」。
+    due = row.due_total if row.due_total and row.due_total > 0 else None
+    if sum(counts.values()) == before and (row.amount is None or due is None):
+        lacking = [n for n, v in (("合同金额", row.amount), ("结算/回款依据", due)) if v is None]
+        _emit(db, run, counts, carried, ReconDiff(
+            run_id=run.id, key=diff_key(row.contract_no, "insufficient_data", None),
+            diff_type="insufficient_data", severity="info", contract_no=row.contract_no,
+            customer=row.customer, expected="可判定的金额/回款依据",
+            actual="缺少：" + "、".join(lacking),
+            detail={"bundle_id": bundle_id, "lacking": lacking}), prov)
 
 
 def _checkrow_from_ledger(r: LedgerRow) -> CheckRow:
     """台账行 → 待核对业务；`due_total` = 已结算额优先，退回合同金额。"""
+    term = int((r.extra or {}).get("term_days") or settings.RECON_DEFAULT_TERM_DAYS or 0)
     return CheckRow(contract_no=r.contract_no, customer=r.customer, amount=r.amount,
                     sign_date=r.sign_date, settlement_total=r.settlement_total,
                     received_total=r.received_total, our_entity=r.our_entity,
                     due_total=r.settlement_total if r.settlement_total and r.settlement_total > 0
                     else r.amount,
-                    direction=_norm_direction(r.direction))
+                    direction=_norm_direction(r.direction),
+                    term_days=term, due_date=_due_date(r.sign_date, term))
 
 
 def _archive_rows(db: Session) -> list[CheckRow]:
@@ -644,11 +794,13 @@ def _archive_rows(db: Session) -> list[CheckRow]:
                 continue
             seen.add(key)
             # 该收付 = 包内结算/发票分桶合计（结算了就该收到钱），没有结算类单据退回合同金额
+            term = int(settings.RECON_DEFAULT_TERM_DAYS or 0)
             rows.append(CheckRow(contract_no=g["contract_no"], customer=rep["customer"],
                                  amount=g["amount"], sign_date=g["sign_date"],
                                  our_entity=rep["our_entity"],
                                  due_total=g["settlement_sum"] or g["amount"],
-                                 direction=rep["direction"]))
+                                 direction=rep["direction"],
+                                 term_days=term, due_date=_due_date(g["sign_date"], term)))
     return rows
 
 
@@ -665,9 +817,10 @@ def _resolve_source(db: Session, source: str) -> str:
 
 
 def run_reconciliation(db: Session, ledger_id: int | None = None,
-                       source: str = "auto") -> ReconRun:
+                       source: str = "auto", as_of: str | None = None) -> ReconRun:
     mode = _resolve_source(db, source)
     docs = build_doc_index(db)
+    as_of = (as_of or date.today().isoformat())
 
     ledgers: list[Ledger] = []
     rows: list = []
@@ -683,7 +836,7 @@ def run_reconciliation(db: Session, ledger_id: int | None = None,
         rows = _archive_rows(db)
 
     run = ReconRun(ledger_id=ledgers[0].id if ledgers else None, status="running",
-                   total_rows=len(rows), total_docs=len(docs), source=mode)
+                   total_rows=len(rows), total_docs=len(docs), source=mode, as_of=as_of)
     db.add(run)
     db.flush()
 
@@ -701,18 +854,24 @@ def run_reconciliation(db: Session, ledger_id: int | None = None,
             m = match_row(docs, row)
             used |= m.doc_ids
             known |= contract_variants(row.contract_no)
-            _check_row(db, run, counts, carried, row, m, reqs)
+            _check_row(db, run, counts, carried, row, m, reqs, as_of=as_of)
+        ledger_nos = [row.contract_no for row in rows if row.contract_no]
         for d in docs:
-            if d.contract_no and d.id not in used and not (d.variants & known):
-                _emit(db, run, counts, carried, ReconDiff(
-                    run_id=run.id, key=diff_key(d.contract_no, "extra_doc", d.id),
-                    diff_type="extra_doc", severity="warn", contract_no=d.contract_no,
-                    customer=d.customer, document_id=d.id,
-                    expected="台账中应存在该合同编号", actual=f"文档 {d.filename} 无对应台账",
-                    detail={"file": d.filename}))
+            if not d.contract_no or d.id in used or (d.variants & known):
+                continue
+            # 短号写法（台账写全号、档案写短号）仍算有台账，别报成多余文档
+            if any(same_contract(d.contract_no, n) for n in ledger_nos):
+                continue
+            _emit(db, run, counts, carried, ReconDiff(
+                run_id=run.id, key=diff_key(d.contract_no, "extra_doc", d.id),
+                diff_type="extra_doc", severity="warn", contract_no=d.contract_no,
+                customer=d.customer, document_id=d.id,
+                expected="台账中应存在该合同编号", actual=f"文档 {d.filename} 无对应台账",
+                detail={"file": d.filename}))
     else:
         for row in rows:
-            _check_row(db, run, counts, carried, row, match_contract(docs, row.contract_no), reqs)
+            _check_row(db, run, counts, carried, row, match_contract(docs, row.contract_no), reqs,
+                       as_of=as_of)
 
     run.counts = counts
     run.status = "completed"
@@ -728,7 +887,9 @@ def diffs_query(db: Session, run_id: int, only_open: bool = False, diff_type: st
         q = q.filter(ReconDiff.resolved.is_(False))
     if diff_type:
         q = q.filter(ReconDiff.diff_type == diff_type)
-    return q.order_by(ReconDiff.severity.desc(), ReconDiff.id).all()
+    # severity 是字符串，直接 desc() 得到 warn > info > error，最严重的反而垫底
+    rank = case((ReconDiff.severity == "error", 0), (ReconDiff.severity == "warn", 1), else_=2)
+    return q.order_by(rank, ReconDiff.id).all()
 
 
 def resolve_diff(db: Session, diff: ReconDiff, note: str = "") -> None:
@@ -957,6 +1118,8 @@ DIFF_TYPE_LABEL = {
     "extra_doc": "文档无对应台账",
     "date_suspect": "日期可疑",
     "seal_missing": "合同疑似缺章",
+    "insufficient_data": "数据不足，无法判定",
+    "not_yet_due": "账期未到",
 }
 
 

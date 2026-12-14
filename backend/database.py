@@ -205,6 +205,7 @@ LEFT JOIN (
 # 只加不删，逐列 try/except，失败也只记日志——绝不因为一次补列失败而让程序起不来。
 ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("recon_runs", "source", "VARCHAR(12) NOT NULL DEFAULT 'ledger'"),
+    ("recon_runs", "as_of", "VARCHAR(10) NOT NULL DEFAULT ''"),
     ("recycle_items", "prev_status", "VARCHAR(20) NOT NULL DEFAULT ''"),
     # 格式样本从「只有精确指纹」升级成「版式记忆」：多存三层特征，老样本先留空，
     # 由 /api/memory/samples/backfill 重新解析补上（解析要走 OCR，不该拖慢启动）。
@@ -214,6 +215,10 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("document_samples", "enabled", "BOOLEAN NOT NULL DEFAULT 1"),
     ("document_samples", "usage_count", "INTEGER NOT NULL DEFAULT 0"),
     ("document_samples", "note", "VARCHAR(500) NOT NULL DEFAULT ''"),
+    # 字段取数出处：老记录留空，重新识别后才有；界面据此显示「这个值从哪来」
+    ("document_fields", "evidence", "TEXT NOT NULL DEFAULT '{}'"),
+    # 解析/OCR 告警：老记录留空，重新识别后才有
+    ("documents", "parse_warnings", "TEXT NOT NULL DEFAULT '[]'"),
 ]
 
 

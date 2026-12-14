@@ -20,7 +20,7 @@ RES_DIR = Path(str(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent.
 # BASE_DIR：可写数据根。打包后落在 %LOCALAPPDATA%\DocFlow，换 exe 不丢数据、不需要管理员权限
 _HOME = RES_DIR if not IS_FROZEN else Path(os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA') or str(Path.home())) / 'DocFlow'
 BASE_DIR = Path(os.environ.get('DOCFLOW_HOME') or str(_HOME))
-VERSION = '2.5.2'
+VERSION = '2.6.0'
 _COMPANY_SPLIT_RE = re.compile(r"[,，、;；\r\n]+")
 
 
@@ -64,7 +64,10 @@ class Settings(BaseSettings):
     # 命名格式学习：手工改一次文件名就反推出格式；覆盖率太低的临时起意名字不学
     NAMING_LEARN_ENABLED: bool = True
     NAMING_LEARN_MIN_COVERAGE: float = 0.4
+    # 低于此置信度的字段值不入文件名：0.55 的猜测不该和 0.92 的确证同权写进名字与归档路径
+    NAMING_MIN_FIELD_CONFIDENCE: float = 0.6
     ALLOW_OVERWRITE: bool = False
+    KEEP_ORIGINAL_FILES: bool = True                              # 整理外部目录/监控目录时保留原文件（复制而非移动）
     RECYCLE_RETENTION_DAYS: int = 30                              # 0 = 永不自动清理
 
     # 置信度
@@ -90,6 +93,9 @@ class Settings(BaseSettings):
     # OCR
     OCR_ENABLED: bool = True
     OCR_MAX_PAGES: int = 20
+    OCR_DPI: int = 300                                    # 渲染扫描页的分辨率；144dpi 对小字合同不够
+    OCR_MIN_SCORE: float = 0.3                            # 低于此置信度的行当噪声丢弃
+    OCR_WARN_SCORE: float = 0.6                           # 整页平均低于此值 → 告警「识别质量差」
 
     # AI（OpenAI 兼容）
     AI_ENABLED: bool = False
@@ -117,6 +123,7 @@ class Settings(BaseSettings):
     RECON_INTERVAL_MINUTES: int = 360
     # 回款/付款容差：银行手续费、尾差、分批到账太常见，拿结算那套 0.5% 去比回款会天天刷屏
     RECON_PAYMENT_TOLERANCE_PCT: float = 0.01
+    RECON_DEFAULT_TERM_DAYS: int = 0                       # 台账没写账期时的默认账期（天）；0=签订即到期
 
     # 文档归集：采购/销售合并建议的阈值
     # 本公司名称：区分「我方 / 对方」的唯一可靠依据（支持逗号/顿号/分号分隔多个主体）。

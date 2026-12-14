@@ -268,7 +268,7 @@ def learn(db: Session, doc: Document, final_filename: str, *, source: str = SOUR
     doc_type = (doc.document_type or "").strip()
     if not doc_type:
         return None
-    fields_map = {f.name: (f.value, f.confidence) for f in doc.fields}
+    fields_map = fields_map_of(db, doc)   # 直查库：同 session 刚写的字段不在关系缓存里
     cat_path = category_path if category_path is not None else category_path_for(db, doc)
     original = Path(doc.original_filename or "").stem
     ext = Path(final_filename).suffix or Path(doc.current_path or doc.original_path).suffix

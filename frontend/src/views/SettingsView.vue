@@ -53,6 +53,7 @@ async function save() {
       w_rule: s.value.weights.rule, w_field: s.value.weights.field,
       w_keyword: s.value.weights.keyword, w_ai: s.value.weights.ai,
       allow_overwrite: s.value.allow_overwrite,
+      keep_original_files: s.value.keep_original_files,
       recycle_retention_days: s.value.recycle_retention_days,
       max_workers: s.value.max_workers, max_upload_mb: s.value.max_upload_mb,
       ocr_enabled: s.value.ocr_enabled, ocr_max_pages: s.value.ocr_max_pages,
@@ -220,6 +221,10 @@ onActivated(load)
             <el-form-item label="允许覆盖同名文件">
               <el-switch v-model="s.allow_overwrite" />
               <span class="hint" style="margin-left: 10px">关闭时重名自动 _001 编号，最安全</span>
+            </el-form-item>
+            <el-form-item label="整理外部目录时保留原文件">
+              <el-switch v-model="s.keep_original_files" />
+              <span class="hint" style="margin-left: 10px">开启时仅复制归档，不移动/改名/删除原位置文件；关闭则会直接移走原文件</span>
             </el-form-item>
           </div>
         </el-form>
