@@ -110,6 +110,17 @@ async function toggleSettled(b: any) {
   await load()
 }
 
+async function editTermDays(b: any) {
+  const { value } = await ElMessageBox.prompt(
+    '请输入合同账期天数（0 表示清空并使用台账/系统默认账期）',
+    '设置账期',
+    { inputValue: String(b.term_days || 0), inputPattern: /^\d{1,4}$/, inputErrorMessage: '请输入 0~3650 的整数' },
+  )
+  await http.patch('/bundles/' + b.id, { term_days: Number(value) })
+  ElMessage.success('账期已更新')
+  await load()
+}
+
 async function removeBundle(b: any) {
   await ElMessageBox.confirm('解散业务包「' + b.name + '」？只解除关联，文档本身不会删除。', '解散',
     { type: 'warning' })
@@ -201,6 +212,21 @@ async function exportAll() {
   a.download = name + '.zip'
   a.click()
   URL.revokeObjectURL(url)
+}
+
+async function exportBundleTable(fmt: 'csv' | 'xlsx') {
+  if (!cur.value) return
+  const blob: any = await http.get(`/bundles/${cur.value.id}/export`, { params: { fmt }, responseType: 'blob' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${zipName.value}_明细.${fmt}`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+function fmtQtys(list?: any[]): string {
+  return (list || []).map((q: any) => `${q.value}${q.unit ? ' ' + q.unit : ''}`).join(' + ')
 }
 
 async function mergeInto(saleId: number, purchaseId: number) {
@@ -368,12 +394,15 @@ onActivated(load)
             <span><i>方向</i>{{ dirCn(cur.direction) }}</span>
             <span><i>合同金额</i>{{ money(cur.amount) }}</span>
             <span><i>签订日期</i>{{ cur.sign_date || '—' }}</span>
+            <span><i>账期</i>{{ cur.term_days ? `${cur.term_days} 天` : '默认' }}</span>
             <span><i>更新</i>{{ fmtTime(cur.updated_at) }}</span>
           </div>
           <div class="toolbar" style="margin-top: 12px">
             <el-button size="small" @click="openAdd">加入文档</el-button>
             <el-button size="small" @click="exportAll">导出整包</el-button>
+            <el-button size="small" @click="exportBundleTable('xlsx')">导出明细</el-button>
             <el-button size="small" @click="rename(cur)">重命名</el-button>
+            <el-button size="small" @click="editTermDays(cur)">设账期</el-button>
             <el-button size="small" @click="toggleSettled(cur)">{{ cur.status === 'settled' ? '标记未结清' : '标记已结清' }}</el-button>
             <div class="grow" />
             <el-button size="small" text type="danger" @click="removeBundle(cur)">解散</el-button>
@@ -382,10 +411,16 @@ onActivated(load)
 
         <el-card v-for="(g, gi) in cur.groups" :key="gi" class="page-card grp-card" :header="g.contract_no || '未编号单据'">
           <div class="grp-sum hint muted">
-            合同金额 {{ money(g.amount) }} · 已结算<span class="muted">（{{ g.settlement_role || '单据' }}）</span>
-            {{ money(g.settlement_sum) }}
+            合同金额 {{ money(g.amount) }}
+            <span v-if="fmtQtys(g.contract_quantities)"> · 约定量 {{ fmtQtys(g.contract_quantities) }}</span>
+            <span v-if="g.delivery_amount != null"> · 履约 {{ money(g.delivery_amount) }}</span>
+            <span v-if="fmtQtys(g.delivery_quantities)">（{{ fmtQtys(g.delivery_quantities) }}）</span>
+            · 已结算 {{ g.settled_amount == null ? '暂无结算金额' : money(g.settled_amount) }}
+            <span v-if="fmtQtys(g.settled_quantities)">（{{ fmtQtys(g.settled_quantities) }}）</span>
+            <span v-if="g.invoiced_amount != null"> · 已开票 {{ money(g.invoiced_amount) }}</span>
+            <span v-if="fmtQtys(g.invoiced_quantities)">（{{ fmtQtys(g.invoiced_quantities) }}）</span>
             <span v-if="g.amount_gap !== null && g.amount_gap !== undefined" :class="numGap(g) ? 'gap-bad' : 'gap-ok'">
-              · 差额 {{ money(g.amount_gap) }}
+              · {{ g.settlement_role }}与合同差额 {{ money(g.amount_gap) }}
             </span>
             <span v-if="g.missing.length" class="gap-bad">· 缺 {{ g.missing.join('、') }}</span>
             <span v-else-if="g.required.length" class="gap-ok">· 单据齐备</span>
@@ -399,7 +434,8 @@ onActivated(load)
               <DocThumb :doc-id="d.document_id" :file-type="d.file_type" :exists="d.file_exists" :size="104" />
               <div class="dt-cap">{{ d.filename }}</div>
               <div class="dt-meta"><el-tag size="small">{{ d.role }}</el-tag><span class="mono">{{ money(d.amount) }}</span></div>
-              <div class="dt-meta"><span class="muted">{{ d.doc_date || '—' }}</span></div>
+              <div class="dt-meta"><span class="muted">{{ d.doc_date || '—' }}</span><span v-if="d.quantity" class="mono muted">{{ d.quantity }}{{ d.quantity_unit }}</span></div>
+              <div v-if="d.goods || d.vessel" class="dt-meta"><span class="muted">{{ [d.goods, d.vessel].filter(Boolean).join(' · ') }}</span></div>
               <div class="dt-ops">
                 <el-button size="small" text @click.stop="editRole(d)">改角色</el-button>
                 <el-button size="small" text type="danger" @click.stop="pickDoc(d)">移出</el-button>
@@ -413,7 +449,8 @@ onActivated(load)
                 <el-tag size="small" :type="reqOk(g, d.role) ? 'success' : 'warning'">{{ d.role }}</el-tag>
                 <span class="mono">{{ money(d.amount) }}</span>
               </div>
-              <div class="dt-meta"><span class="muted">{{ d.doc_date || '—' }}</span></div>
+              <div class="dt-meta"><span class="muted">{{ d.doc_date || '—' }}</span><span v-if="d.quantity" class="mono muted">{{ d.quantity }}{{ d.quantity_unit }}</span></div>
+              <div v-if="d.goods || d.vessel" class="dt-meta"><span class="muted">{{ [d.goods, d.vessel].filter(Boolean).join(' · ') }}</span></div>
               <div class="dt-ops">
                 <el-button size="small" text @click.stop="editRole(d)">改角色</el-button>
                 <el-button size="small" text type="danger" @click.stop="pickDoc(d)">移出</el-button>
@@ -450,7 +487,8 @@ onActivated(load)
                 <el-tag size="small" type="success">{{ d.role }}</el-tag>
                 <span class="mono">{{ money(d.amount) }}</span>
               </div>
-              <div class="dt-meta"><span class="muted">{{ d.doc_date || '—' }}</span></div>
+              <div class="dt-meta"><span class="muted">{{ d.doc_date || '—' }}</span><span v-if="d.quantity" class="mono muted">{{ d.quantity }}{{ d.quantity_unit }}</span></div>
+              <div v-if="d.goods || d.vessel" class="dt-meta"><span class="muted">{{ [d.goods, d.vessel].filter(Boolean).join(' · ') }}</span></div>
               <div class="dt-ops">
                 <el-button size="small" text @click.stop="editRole(d)">改角色</el-button>
                 <el-button size="small" text type="danger" @click.stop="pickDoc(d)">移出</el-button>
@@ -466,7 +504,7 @@ onActivated(load)
             </div>
           </div>
           <div class="hint muted pay-hint">
-            对账按「{{ payWords(cur).due || '应收' }} = 已结算金额」比对凭证合计，容差可在设置里调；
+            {{ payWords(cur).due || '应收' }}按已归档结算单合计计算，缺少结算金额时采用合同金额。容差可在设置里调。
             缺凭证/金额不符会作为差异出现在台账对账页，从那里上传同样会自动归进本包。
           </div>
         </el-card>

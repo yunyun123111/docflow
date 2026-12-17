@@ -17,6 +17,7 @@ import csv
 import io
 import re
 import threading
+from backend.services import maintenance
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -60,7 +61,7 @@ HEADER_ALIASES = {
     "contract_sign_date": ["签订日期", "签约日期", "签署日期", "合同日期", "日期"],
     "direction": ["业务类别", "方向", "购销类型", "类型"],
     "settlement_total": ["结算金额", "已结算金额", "结算合计"],
-    "received_total": ["回款金额", "已回款金额", "累计回款", "收款金额",
+    "received_total": ["已收付金额", "回款金额", "已回款金额", "累计回款", "收款金额",
                        "付款金额", "已付款金额", "累计付款", "到账金额", "实收金额", "已收金额"],
     "contract_name": ["合同名称", "项目名称", "标的"],
     "term_days": ["账期", "账期天数", "付款账期", "付款期限", "信用期", "结算账期"],
@@ -260,6 +261,7 @@ def read_ledger_file(path: str | Path, sheet_map: dict | None = None) -> dict:
     from backend.utils.fs import fs_path
 
     wb = openpyxl.load_workbook(fs_path(path), read_only=True, data_only=True)
+    is_archive_ledger = "业务台账汇总" in wb.sheetnames
     sheets: dict[str, str] = {}
     collected: dict[str, list[dict]] = {"contract": [], "settlement": [], "payment": []}
     for ws in wb.worksheets:
@@ -268,9 +270,16 @@ def read_ledger_file(path: str | Path, sheet_map: dict | None = None) -> dict:
             headers = list(next(rows_iter))
         except StopIteration:
             continue
-        kind = (sheet_map or {}).get(ws.title) or _detect_sheet_kind([str(h or "") for h in headers])
+        header_strs = [str(h or "") for h in headers]
+        if sheet_map and ws.title in sheet_map:
+            kind = sheet_map[ws.title]
+        elif is_archive_ledger and ws.title != "业务台账汇总":
+            sheets[ws.title] = "detail"
+            continue
+        else:
+            kind = _detect_sheet_kind(header_strs)
         sheets[ws.title] = kind or "unknown"
-        if not kind:
+        if not kind or kind == "ignore":
             continue
         cols = {k: _find_col([str(h or "") for h in headers], k) for k in HEADER_ALIASES}
         for raw in rows_iter:
@@ -399,15 +408,24 @@ def _doc_field(doc: Document, name: str) -> str:
 
 
 def build_doc_index(db: Session) -> list[DocRecord]:
-    docs = db.query(Document).filter(Document.status == STATUS_ARCHIVED).all()
+    from backend.services import archive_ledger
+    from backend.services.duplicates import business_documents
+
+    docs = business_documents(db.query(Document).filter(Document.status == STATUS_ARCHIVED).all())
     out: list[DocRecord] = []
     for d in docs:
         cno = _doc_field(d, FIELD_CONTRACT_NO)
+        raw_amt = to_decimal(_doc_field(d, FIELD_AMOUNT))
+        amt = (
+            archive_ledger.signed_payment_amount(d, raw_amt)[0]
+            if (d.document_type or "") in PAY_DOC_TYPES
+            else raw_amt
+        )
         rec = DocRecord(
             id=d.id, filename=d.current_filename or d.original_filename,
             doc_type=d.document_type or "", contract_no=cno,
             customer=_doc_field(d, FIELD_COUNTERPARTY),
-            amount=to_decimal(_doc_field(d, FIELD_AMOUNT)),
+            amount=amt,
             doc_date=_doc_field(d, FIELD_DATE), has_seal=d.has_seal,
             variants=contract_variants(cno), role=bundle_service.derive_role(db, d),
         )
@@ -793,12 +811,12 @@ def _archive_rows(db: Session) -> list[CheckRow]:
             if key in seen:
                 continue
             seen.add(key)
-            # 该收付 = 包内结算/发票分桶合计（结算了就该收到钱），没有结算类单据退回合同金额
+            # 与业务包采用相同的结算依据，缺少结算金额时采用合同金额
             term = int(settings.RECON_DEFAULT_TERM_DAYS or 0)
             rows.append(CheckRow(contract_no=g["contract_no"], customer=rep["customer"],
                                  amount=g["amount"], sign_date=g["sign_date"],
                                  our_entity=rep["our_entity"],
-                                 due_total=g["settlement_sum"] or g["amount"],
+                                 due_total=g["due_sum"],
                                  direction=rep["direction"],
                                  term_days=term, due_date=_due_date(g["sign_date"], term)))
     return rows
@@ -1126,11 +1144,13 @@ DIFF_TYPE_LABEL = {
 def export_diffs_csv(db: Session, run_id: int) -> bytes:
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["类型", "严重度", "合同编号", "客户", "期望", "实际", "文档ID", "状态", "备注"])
+    from backend.utils.spreadsheet import csv_safe_row
+
+    w.writerow(csv_safe_row(["类型", "严重度", "合同编号", "客户", "期望", "实际", "文档ID", "状态", "备注"]))
     for d in diffs_query(db, run_id):
-        w.writerow([DIFF_TYPE_LABEL.get(d.diff_type, d.diff_type), d.severity, d.contract_no,
+        w.writerow(csv_safe_row([DIFF_TYPE_LABEL.get(d.diff_type, d.diff_type), d.severity, d.contract_no,
                     d.customer, d.expected, d.actual, d.document_id or "",
-                    "已处理" if d.resolved else "未处理", d.resolution_note])
+                    "已处理" if d.resolved else "未处理", d.resolution_note]))
     return buf.getvalue().encode("utf-8-sig")
 
 
@@ -1140,16 +1160,18 @@ def export_diffs_xlsx(db: Session, run_id: int) -> bytes:
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "差异明细"
-    ws.append(["类型", "严重度", "合同编号", "客户", "期望", "实际", "文档ID", "状态", "备注"])
+    from backend.utils.spreadsheet import append_text_safe
+
+    append_text_safe(ws, ["类型", "严重度", "合同编号", "客户", "期望", "实际", "文档ID", "状态", "备注"])
     for d in diffs_query(db, run_id):
-        ws.append([DIFF_TYPE_LABEL.get(d.diff_type, d.diff_type), d.severity, d.contract_no,
+        append_text_safe(ws, [DIFF_TYPE_LABEL.get(d.diff_type, d.diff_type), d.severity, d.contract_no,
                    d.customer, d.expected, d.actual, d.document_id or "",
                    "已处理" if d.resolved else "未处理", d.resolution_note])
     run = db.get(ReconRun, run_id)
     ws2 = wb.create_sheet("汇总")
-    ws2.append(["差异类型", "数量"])
+    append_text_safe(ws2, ["差异类型", "数量"])
     for k, v in (run.counts or {}).items() if run else []:
-        ws2.append([DIFF_TYPE_LABEL.get(k, k), v])
+        append_text_safe(ws2, [DIFF_TYPE_LABEL.get(k, k), v])
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
@@ -1168,7 +1190,7 @@ def _loop(stop: threading.Event) -> None:
 
     while not stop.is_set():
         try:
-            with SessionLocal() as db:
+            with maintenance.access(), SessionLocal() as db:
                 run = run_reconciliation(db)
                 _status.update(last_run=datetime.now().isoformat(timespec="seconds"),
                                last_run_id=run.id, error="")

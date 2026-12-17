@@ -25,10 +25,12 @@ async function addField() {
   const value = newField.value.value.trim()
   if (!name) { ElMessage.warning('先填字段名'); return }
   if (!value) { ElMessage.warning('字段值不能为空'); return }
-  if (!props.docId) return
-  await http.patch(`/documents/${props.docId}`, { fields: { [name]: value } })
+  const id = props.docId
+  if (!id) return
+  const updated = await http.patch(`/documents/${id}`, { fields: { [name]: value } })
+  if (id !== props.docId) return
   newField.value = { name: '', value: '' }
-  docInfo.value = await http.get(`/documents/${props.docId}`)
+  docInfo.value = updated
   emit('fields-changed')
   ElMessage.success(`已添加字段「${name}」`)
 }
@@ -95,6 +97,7 @@ const tableRows = computed(() => {
 })
 
 function reset() {
+  newField.value = { name: '', value: '' }
   renderTask?.cancel?.()
   renderTask = null
   pdfDoc.value?.destroy?.()
@@ -421,7 +424,7 @@ defineExpose({ goPage, step, zoomBy, rotate, setZoom, load, tab, reload: load })
             <el-descriptions-item label="路径" :span="2"><span class="mono">{{ docInfo.path }}</span></el-descriptions-item>
           </el-descriptions>
           <h4>识别字段</h4>
-          <div class="add-field">
+          <div v-if="docInfo && !['recycled', 'processing'].includes(docInfo.status)" class="add-field">
             <el-input v-model="newField.name" size="small" placeholder="字段名，如 船名 / 吨数" style="width: 150px" />
             <el-input v-model="newField.value" size="small" placeholder="值" style="flex: 1 1 auto" />
             <el-button size="small" type="primary" plain @click="addField">添加字段</el-button>

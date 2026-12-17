@@ -140,10 +140,27 @@ def test_ai():
     return {"ok": True, "echo": echo or "(空回复)", "seconds": cost, "detail": f"耗时 {cost}s{hint}"}
 
 
+@router.post("/test/email-connection")
+def test_email_connection():
+    from backend.services.email_ingest import test_connection
+
+    if not settings.EMAIL_ENABLED:
+        return {"ok": False, "detail": "邮箱接收未启用，请先启用并保存"}
+    if not (settings.EMAIL_IMAP_HOST and settings.EMAIL_USER):
+        return {"ok": False, "detail": "邮箱未配置"}
+    try:
+        info = test_connection()
+        return {"ok": True, "unseen": info["unseen"], "detail": f"连接成功，未读邮件 {info['unseen']} 封"}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "detail": str(e)[:200]}
+
+
 @router.post("/test/email")
 def test_email():
     from backend.services.email_ingest import poll_once
 
+    if not settings.EMAIL_ENABLED:
+        return {"ok": False, "detail": "邮箱接收未启用，请先启用并保存"}
     if not (settings.EMAIL_IMAP_HOST and settings.EMAIL_USER):
         return {"ok": False, "detail": "邮箱未配置"}
     try:

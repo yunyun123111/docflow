@@ -14,7 +14,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from sqlalchemy import or_, update
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from backend.database import SessionLocal
@@ -66,7 +66,7 @@ def _is_stable(p: Path) -> bool:
         st = p.stat()
     except OSError:
         return False
-    return (time.time() - max(st.st_mtime, st.st_ctime)) >= settings.MIN_FILE_AGE_SECONDS
+    return max(0.0, time.time() - max(st.st_mtime, st.st_ctime)) >= settings.MIN_FILE_AGE_SECONDS
 
 
 class Pipeline:
@@ -96,14 +96,12 @@ class Pipeline:
 
     def start_files_job(self, db: Session, files: list[Path], kind: str = "upload",
                         source: str = "", hints: dict[str, str] | None = None,
-                        in_place: bool = False) -> ProcessingJob:
+                        document_ids: list[int] | None = None) -> ProcessingJob:
         """显式文件列表（上传/监控/邮箱共用）；hints=路径→分类提示。
 
-        in_place=True 是「重新识别」：文件早就入库了，路径和内容都没变，必须原地
-        重跑并保住原来那条记录。若照常走 register，它会用自己的 sha256 把自己判成
-        重复——旧记录永远停在 pending，还凭空多一条 duplicate，包里的条目也接不上。
+        重试和重新识别传入与文件一一对应的文档 ID，避免同路径的历史记录相互认领。
         """
-        return self._launch(db, files, source or "upload", kind, hints=hints, in_place=in_place)
+        return self._launch(db, files, source or "upload", kind, hints=hints, document_ids=document_ids)
 
     def _drop_known(self, db: Session, files: list[Path]) -> list[Path]:
         """跳过已定性（归档/审核/重复）且内容相同的路径；同名不同内容仍处理。"""
@@ -126,7 +124,9 @@ class Pipeline:
 
     def _launch(self, db: Session, files: list[Path], source: str, kind: str,
                 hints: dict[str, str] | None = None,
-                in_place: bool = False) -> ProcessingJob:
+                document_ids: list[int] | None = None) -> ProcessingJob:
+        if document_ids is not None and len(document_ids) != len(files):
+            raise ValueError("文档与文件数量不符")
         job = ProcessingJob(source=source, kind=kind, total=len(files), status="running")
         db.add(job)
         db.commit()
@@ -135,7 +135,7 @@ class Pipeline:
         with self._lock:
             self._cancel[job.id] = cancel
         t = threading.Thread(target=self._run,
-                             args=(job.id, files, cancel, hints or {}, in_place),
+                             args=(job.id, files, cancel, hints or {}, document_ids),
                              name=f"pipeline-{job.id}", daemon=True)
         with self._lock:
             self._threads[job.id] = t
@@ -152,14 +152,15 @@ class Pipeline:
 
     # ---------- worker ----------
     def _run(self, job_id: int, files: list[Path], cancel: threading.Event,
-             hints: dict[str, str], in_place: bool = False) -> None:
+             hints: dict[str, str], document_ids: list[int] | None = None) -> None:
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         workers = max(1, min(settings.MAX_WORKERS, len(files) or 1))
         try:
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                futs = {ex.submit(self._one, job_id, p, cancel, hints.get(str(p), ""), in_place): p
-                        for p in files}
+                futs = {ex.submit(self._one, job_id, p, cancel, hints.get(str(p), ""),
+                                  document_ids[i] if document_ids else None): p
+                        for i, p in enumerate(files)}
                 for fut in as_completed(futs):
                     if cancel.is_set():
                         break
@@ -179,22 +180,26 @@ class Pipeline:
                 self._threads.pop(job_id, None)
 
     def _one(self, job_id: int, path: Path, cancel: threading.Event, hint: str = "",
-             in_place: bool = False) -> None:
+             document_id: int | None = None) -> None:
         if cancel.is_set():
             return
         with SessionLocal() as db:
             try:
-                self.process_file(db, path, job_id, category_hint=hint, in_place=in_place)
+                self.process_file(db, path, job_id, category_hint=hint, document_id=document_id)
             except Exception as e:  # noqa: BLE001
                 logger.exception("处理失败 %s: %s", path, e)
                 db.rollback()
+                db.execute(update(Document).where(
+                    Document.job_id == job_id, Document.status == STATUS_PROCESSING,
+                    Document.current_path == str(path)
+                ).values(status=STATUS_FAILED, error=str(e)[:500]))
                 self._bump(db, job_id, "failed")
 
     # ---------- 单文件核心（上传/批量/监控/邮箱共用） ----------
     def process_file(self, db: Session, path: Path, job_id: int | None = None,
-                     category_hint: str = "", in_place: bool = False) -> Document | None:
+                     category_hint: str = "", document_id: int | None = None) -> Document | None:
         """单文件全流程；重复内容只记 duplicate 并计数。category_hint 来自邮箱主题路由。"""
-        doc = self.register(db, path, job_id, in_place=in_place)
+        doc = self.register(db, path, job_id, document_id=document_id)
         if doc is None:
             self._bump(db, job_id, "failed")
             return None
@@ -205,24 +210,27 @@ class Pipeline:
         return self.recognize(db, doc, job_id, category_hint=category_hint)
 
     def register(self, db: Session, path: Path, job_id: int | None = None,
-                 in_place: bool = False) -> Document | None:
-        """入库登记 + 去重。返回新 Document；重复内容返回 duplicate 记录。
-
-        in_place 时按路径认领已存在的记录（含刚进回收站的，重识别等于把它捞回来）。
-        """
+                 document_id: int | None = None) -> Document | None:
+        """入库登记 + 去重。重试在原记录上处理，取消或未开始时保留原状态。"""
         if not path.is_file():
             return None
-        if in_place:
-            target = str(path)
-            mine = (db.query(Document)
-                    .filter(or_(Document.current_path == target, Document.original_path == target))
-                    .order_by(Document.status == STATUS_RECYCLED, Document.id.desc()).first())
-            if mine is not None:
-                mine.status = STATUS_PENDING
-                mine.error = ""
-                mine.job_id = job_id
-                db.commit()
-                return mine
+        if settings.recycle_root.resolve() in path.resolve().parents:
+            return None
+        if document_id is not None:
+            mine = db.get(Document, document_id, populate_existing=True)
+            if (not mine or mine.status in (STATUS_RECYCLED, STATUS_PROCESSING)
+                    or Path(mine.current_path or mine.original_path) != path):
+                return None
+            digest = sha256_file(path)
+            claim = db.execute(update(Document).where(
+                Document.id == document_id, Document.status == mine.status,
+                Document.current_path == mine.current_path
+            ).values(status=STATUS_PROCESSING, job_id=job_id, error="", current_path=str(path),
+                     sha256=digest, file_size=path.stat().st_size))
+            if not claim.rowcount:
+                db.rollback()
+                return None
+            return mine
         ftype = get_file_type(path)
         if ftype == "unknown":
             return None
@@ -240,6 +248,7 @@ class Pipeline:
                            original_path=str(path), current_path=str(path),
                            file_type=ftype, file_size=path.stat().st_size, sha256=digest,
                            status=STATUS_DUPLICATE, job_id=job_id,
+                           duplicate_primary_id=twin.duplicate_primary_id or twin.id, duplicate_kind="exact",
                            error=f"与 #{twin.id} {twin.current_filename or twin.original_filename} 内容相同")
             db.add(dup)
             db.commit()
@@ -281,8 +290,10 @@ class Pipeline:
         # 证据只用用户上传时的原始名：current_filename 是上一次识别自己拼出来的，
         # 拿它再喂回去，被判成「发票_20260512_…pdf」的合同就永远翻不回来。
         probe_name = doc.original_filename or doc.current_filename or ""
-        extracted = fields_service.extract(probe_name, parsed.text)
+        extracted = fields_service.extract(probe_name, parsed.text, db=db)
         cls = classify(db, probe_name, parsed.text, extracted.values)
+        if cls.document_type:
+            extracted = fields_service.extract(probe_name, parsed.text, db=db, document_type=cls.document_type)
         doc.document_type = cls.document_type
         doc.suggested_category_id = cls.category_id
         doc.title = (doc.current_filename or doc.original_filename).rsplit(".", 1)[0]
@@ -307,16 +318,36 @@ class Pipeline:
         for stale in [x for x in doc.fields
                       if x.source != "manual" and x.name not in keep_names]:
             db.delete(stale)
+        db.flush()
+
+        from backend.services import field_defs
+
+        live_rows = db.query(DocumentField).filter(DocumentField.document_id == doc.id).all()
+        live_map = {f.name: (f.value, f.confidence) for f in live_rows}
+        live_ev = {f.name: dict(f.evidence or {}) for f in live_rows}
+        field_issues = field_defs.validate_fields(
+            db, doc.document_type, live_map, target_status="archived", evidences=live_ev,
+        )
+        if field_issues:
+            detail = dict(doc.confidence_detail or {})
+            detail["field_issues"] = field_issues
+            doc.confidence_detail = detail
+            warns = list(doc.parse_warnings or [])
+            for issue in field_issues:
+                if issue["message"] not in warns:
+                    warns.append(issue["message"])
+            doc.parse_warnings = warns
         doc.processed_at = datetime.now()
 
+        hint_cat = None
         if category_hint:
             hint_cat = self._find_category(db, category_hint)
             if hint_cat:
                 doc.suggested_category_id = hint_cat.id
                 cls.category_id = hint_cat.id
                 cls.category_path = hint_cat.path
-        if cls.confidence >= settings.AUTO_ARCHIVE_THRESHOLD or (category_hint and doc.suggested_category_id
-                                                                 and cls.confidence >= settings.REVIEW_THRESHOLD):
+        threshold = settings.REVIEW_THRESHOLD if hint_cat else settings.AUTO_ARCHIVE_THRESHOLD
+        if not parsed.needs_review and not field_issues and cls.confidence >= threshold:
             self.archive_auto(db, doc, cls)
             self._bump(db, job_id, "archived")
         else:
@@ -333,23 +364,20 @@ class Pipeline:
         fields_map = self._fields_map(db, doc)
         choice = naming.resolve_choice(db, doc.document_type)
         original = Path(doc.original_filename).stem
+        from backend.services import field_defs
+
+        aliases = field_defs.alias_map(db, doc.document_type)
         new_name = render_name(choice.pattern, fields_map, ext,
-                               doc.document_type, cls.category_path, datetime.now(), original)
+                               doc.document_type, cls.category_path, datetime.now(), original, aliases=aliases)
         segments = render_path(settings.ARCHIVE_TEMPLATE, fields_map,
-                               doc.document_type, cls.category_path, datetime.now(), original)
+                               doc.document_type, cls.category_path, datetime.now(), original, aliases=aliases)
         self.apply_archive(db, doc, segments, new_name)
         naming.record_usage(db, choice)
 
     # ---------- 供审核确认复用 ----------
     def apply_archive(self, db: Session, doc: Document, segments: list[str], new_name: str) -> Path:
-        from backend.utils.fs import unique_filename as _u
-
-        target_dir = Path(settings.document_root, *segments)
-        suffix = Path(doc.current_path).suffix
-        if suffix and new_name.lower().endswith(suffix.lower()):
-            new_name = new_name[: -len(suffix)]   # 模板已经拼过扩展名，别再叠一层 .txt.txt
-        target = _u(target_dir, safe_filename(new_name, suffix))
         src = Path(doc.current_path)
+        target = self.archive_target(doc, segments, new_name)
         old = str(src)
         _, copied = place_file(src, target)
         doc.current_path = str(target)
@@ -368,6 +396,13 @@ class Pipeline:
         except Exception as exc:  # noqa: BLE001
             logger.warning("归档后自动入包失败 doc=%s: %s", doc.id, exc)
         return target
+
+    @staticmethod
+    def archive_target(doc: Document, segments: list[str], new_name: str) -> Path:
+        src = Path(doc.current_path or doc.original_path)
+        directory = Path(settings.document_root, *segments)
+        name = safe_filename(new_name, src.suffix)
+        return src if src == directory / name else unique_filename(directory, name)
 
     def rename(self, db: Session, doc: Document, base: str) -> str:
         """手动重命名（托管目录内原地改名；外部原文件改复制到待整理区，保留原件）；顺手学习命名习惯。"""
@@ -406,12 +441,15 @@ class Pipeline:
         src = Path(doc.current_path or doc.original_path)
         cat = db.get(Category, doc.archived_category_id) if doc.archived_category_id else None
         choice = naming.resolve_choice(db, doc.document_type)
+        from backend.services import field_defs
+
+        aliases = field_defs.alias_map(db, doc.document_type)
         new_name = render_name(choice.pattern, self._fields_map(db, doc), src.suffix,
                                doc.document_type, cat.path if cat else "", datetime.now(),
-                               Path(doc.original_filename).stem)
+                               Path(doc.original_filename).stem, aliases=aliases)
         if new_name == src.name:
             return None
-        target = _u(src.parent, safe_filename(new_name, src.suffix))
+        target = _u(src.parent, new_name)
         old = str(src)
         place_file(src, target)
         doc.current_path = str(target)
@@ -471,18 +509,17 @@ class Pipeline:
         """重试 failed 文档；only=parse|ocr|ai|read 可按失败类别过滤。"""
         q = db.query(Document).filter(Document.status == STATUS_FAILED)
         files = []
+        ids = []
         for doc in q.all():
             if only and not (doc.error or "").startswith(only):
                 continue
             p = Path(doc.current_path or doc.original_path)
             if p.is_file():
-                doc.status = STATUS_PENDING
-                doc.error = ""
+                ids.append(doc.id)
                 files.append(p)
-        db.commit()
         if not files:
             return None
-        return self._launch(db, files, "retry", "retry")
+        return self._launch(db, files, "retry", "retry", document_ids=ids)
 
 
 def _norm_path(raw: str | Path) -> str:

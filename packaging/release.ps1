@@ -123,6 +123,8 @@ if (-not (Test-Path (Join-Path $dist "DocFlow.exe"))) { throw "产物缺失：$d
 # 分享包附带使用说明：接收方双击 exe 即可上手
 $noteSrc = Join-Path $PSScriptRoot "使用说明.txt"
 if (Test-Path $noteSrc) { Copy-Item $noteSrc (Join-Path $dist "使用说明.txt") -Force }
+$compatLauncher = Join-Path $PSScriptRoot "兼容模式启动.bat"
+if (Test-Path $compatLauncher) { Copy-Item $compatLauncher (Join-Path $dist "兼容模式启动.bat") -Force }
 # 许可证必须随包：「关于与授权」页的许可全文由后端回读该文件，
 # 且 PolyForm Noncommercial 要求分发时一并保留许可与版权声明 —— 缺了就不出货。
 foreach ($lic in @('LICENSE', 'LICENSE.zh.txt')) {

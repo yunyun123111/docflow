@@ -19,7 +19,7 @@ _engine = None
 _engine_failed = False
 _lock = threading.Lock()
 _cache_lock = threading.Lock()
-_cache: OrderedDict[str, str] = OrderedDict()
+_cache: OrderedDict[str, tuple[str, dict | None]] = OrderedDict()
 _CACHE_MAX = 200
 # 质量指标走线程局部：流水线是多线程的，全局变量会串页
 _local = threading.local()
@@ -141,10 +141,12 @@ def ocr_image(path) -> str:
     with _cache_lock:
         if key in _cache:
             _cache.move_to_end(key)
-            return _cache[key]
+            text, _local.quality = _cache[key]
+            return text
+    _local.quality = None
     text = _run(Path(fp).read_bytes())
     with _cache_lock:
-        _cache[key] = text
+        _cache[key] = (text, _local.quality)
         _cache.move_to_end(key)
         while len(_cache) > _CACHE_MAX:
             _cache.popitem(last=False)

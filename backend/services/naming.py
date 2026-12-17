@@ -22,12 +22,17 @@ from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.models import RenameTemplate
-from backend.services.fields import FIELD_AMOUNT, FIELD_COMPANY, FIELD_CONTRACT_NO, FIELD_COUNTERPARTY, FIELD_DATE, FIELD_DOC_NO
+from backend.services.fields import (
+    FIELD_AMOUNT, FIELD_COMPANY, FIELD_CONTRACT_NO, FIELD_COUNTERPARTY,
+    FIELD_DATE, FIELD_DOC_NO, FIELD_GOODS, FIELD_QUANTITY, FIELD_QUANTITY_UNIT, FIELD_VESSEL,
+)
 from backend.utils.fs import safe_filename
 
 _FIELD_KEYS = {
     "company": FIELD_COMPANY, "counterparty": FIELD_COUNTERPARTY,
     "contract_no": FIELD_CONTRACT_NO, "amount": FIELD_AMOUNT, "doc_no": FIELD_DOC_NO,
+    "vessel": FIELD_VESSEL, "goods": FIELD_GOODS,
+    "quantity": FIELD_QUANTITY, "quantity_unit": FIELD_QUANTITY_UNIT,
 }
 
 
@@ -113,7 +118,8 @@ def _conf_gate() -> float:
 
 
 def _segment_value(key: str, fields: dict, doc_type: str, category_path: str, now: datetime,
-                   original: str, func: str = "", used: tuple = ()) -> tuple[str, str]:
+                   original: str, func: str = "", used: tuple = (),
+                   aliases: dict[str, str] | None = None) -> tuple[str, str]:
     """返回 (段值, 原因)。原因让界面能说清「这一段为什么是空的」，而不是静默塌掉。
 
     契约：
@@ -158,10 +164,17 @@ def _segment_value(key: str, fields: dict, doc_type: str, category_path: str, no
             value = _amount_value(value, func)
         return value, ("ok" if value else "missing")
     if key == "field":
-        # 通用自定义字段占位符：{field:船名}。补录的业务字段由此进入文件名。
+        # 通用自定义字段占位符：{field:船名} 或配置别名 {field:船舶名称}。
         if not func:
             return "", "unknown"
         entry = fields.get(func)
+        if not entry:
+            from backend.services import field_defs
+
+            amap = aliases if aliases is not None else field_defs.alias_map(None, doc_type)
+            canon = amap.get(func)
+            if canon:
+                entry = fields.get(canon)
         if not entry or not str(entry[0]).strip():
             return "", "missing"
         if float(entry[1]) < gate:
@@ -184,7 +197,7 @@ def _segment_value(key: str, fields: dict, doc_type: str, category_path: str, no
 
 
 def _render(pattern: str, fields: dict, doc_type: str, category_path: str,
-            now: datetime, original: str) -> tuple[str, list[dict]]:
+            now: datetime, original: str, aliases: dict[str, str] | None = None) -> tuple[str, list[dict]]:
     out: list[str] = []
     infos: list[dict] = []
     used: list[str] = []
@@ -195,7 +208,7 @@ def _render(pattern: str, fields: dict, doc_type: str, category_path: str,
         seg, _, rest = tail.partition("}")
         key, sep, func = seg.partition(":")
         value, reason = _segment_value(key.strip(), fields, doc_type, category_path, now, original,
-                                       func.strip() if sep else "", tuple(used))
+                                       func.strip() if sep else "", tuple(used), aliases=aliases)
         out.append(value)
         if value:
             used.append(value)
@@ -205,16 +218,18 @@ def _render(pattern: str, fields: dict, doc_type: str, category_path: str,
 
 
 def explain(pattern: str, fields: dict, doc_type: str = "", category_path: str = "",
-            now: datetime | None = None, original: str = "") -> list[dict]:
+            now: datetime | None = None, original: str = "",
+            aliases: dict[str, str] | None = None) -> list[dict]:
     """逐段说明这个模板会取到什么、为什么空着——命名契约对用户可见的那一面。"""
-    _, infos = _render(pattern, fields, doc_type, category_path, now or datetime.now(), original)
+    _, infos = _render(pattern, fields, doc_type, category_path, now or datetime.now(), original, aliases=aliases)
     return infos
 
 
 def render_name(pattern: str, fields: dict, ext: str, doc_type: str = "", category_path: str = "",
-                now: datetime | None = None, original: str = "") -> str:
+                now: datetime | None = None, original: str = "",
+                aliases: dict[str, str] | None = None) -> str:
     now = now or datetime.now()
-    rendered, _ = _render(pattern, fields, doc_type, category_path, now, original)
+    rendered, _ = _render(pattern, fields, doc_type, category_path, now, original, aliases=aliases)
     base = re.sub(r"_{2,}", "_", rendered).strip("_.- ")
     if not base:
         base = original or "文档"
@@ -222,7 +237,8 @@ def render_name(pattern: str, fields: dict, ext: str, doc_type: str = "", catego
 
 
 def render_path(template: str, fields: dict, doc_type: str, category_path: str,
-                 now: datetime | None = None, original: str = "") -> list[str]:
+                 now: datetime | None = None, original: str = "",
+                 aliases: dict[str, str] | None = None) -> list[str]:
     """归档目录模板逐段渲染；渲染后为空的段跳过。"""
     now = now or datetime.now()
     segments: list[str] = []
@@ -230,7 +246,7 @@ def render_path(template: str, fields: dict, doc_type: str, category_path: str,
         raw = raw.strip()
         if not raw:
             continue
-        seg_raw, _ = _render(raw, fields, doc_type, category_path, now, original)
+        seg_raw, _ = _render(raw, fields, doc_type, category_path, now, original, aliases=aliases)
         seg = re.sub(r"_{2,}", "_", seg_raw).strip("_.- ")
         if seg:
             segments.append(seg)

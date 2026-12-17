@@ -7,9 +7,9 @@ from sqlalchemy.orm import Session
 from backend.database import get_db
 from backend.models import ClassifyRule, FilenameRule, RenameTemplate
 from backend.schemas import (
-    FilenameRuleIn, RenameTemplateIn, RuleIn, SimulateRequest,
+    FieldDefinitionIn, FilenameRuleIn, RenameTemplateIn, RuleIn, SimulateRequest,
 )
-from backend.services import rules as rule_service
+from backend.services import field_defs, learning_eval, rules as rule_service
 from backend.services.learning import adopt, suggestions
 from backend.services.pipeline import pipeline
 
@@ -29,6 +29,8 @@ def list_rules(db: Session = Depends(get_db)):
 
 @router.post("")
 def create_rule(req: RuleIn, db: Session = Depends(get_db)):
+    learning_eval.capture_snapshot(db, label=f"新增规则「{req.name}」前", reason="auto_rule",
+                                 target_kind="classify_rule", commit=False)
     r = ClassifyRule(**req.model_dump())
     db.add(r)
     db.commit()
@@ -40,6 +42,8 @@ def update_rule(rule_id: int, req: RuleIn, db: Session = Depends(get_db)):
     r = db.get(ClassifyRule, rule_id)
     if not r:
         raise HTTPException(404, "规则不存在")
+    learning_eval.capture_snapshot(db, label=f"修改规则「{r.name}」前", reason="auto_rule",
+                                 target_kind="classify_rule", target_id=r.id, commit=False)
     for k, v in req.model_dump().items():
         setattr(r, k, v)
     db.commit()
@@ -51,6 +55,8 @@ def delete_rule(rule_id: int, db: Session = Depends(get_db)):
     r = db.get(ClassifyRule, rule_id)
     if not r:
         raise HTTPException(404, "规则不存在")
+    learning_eval.capture_snapshot(db, label=f"删除规则「{r.name}」前", reason="auto_rule",
+                                 target_kind="classify_rule", target_id=r.id, commit=False)
     db.delete(r)
     db.commit()
     return {"ok": True}
@@ -145,6 +151,44 @@ def delete_filename_rule(rule_id: int, db: Session = Depends(get_db)):
     return {"ok": True}
 
 
+# ---------- 按单据类型配置字段 ----------
+@router.get("/fields")
+def list_field_definitions(document_type: str | None = None, db: Session = Depends(get_db)):
+    return field_defs.list_definitions(db, document_type)
+
+
+@router.get("/fields/effective")
+def effective_field_definitions(document_type: str = "", db: Session = Depends(get_db)):
+    return field_defs.effective_definitions(db, document_type)
+
+
+@router.post("/fields")
+def create_field_definition(req: FieldDefinitionIn, db: Session = Depends(get_db)):
+    try:
+        return field_defs.create_definition(db, req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.put("/fields/{def_id}")
+def update_field_definition(def_id: int, req: FieldDefinitionIn, db: Session = Depends(get_db)):
+    try:
+        return field_defs.update_definition(db, def_id, req.model_dump())
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.delete("/fields/{def_id}")
+def delete_field_definition(def_id: int, db: Session = Depends(get_db)):
+    try:
+        field_defs.delete_definition(db, def_id)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"ok": True}
+
+
 # ---------- 模拟器与学习 ----------
 @router.post("/simulate")
 def simulate(req: SimulateRequest, db: Session = Depends(get_db)):
@@ -152,15 +196,22 @@ def simulate(req: SimulateRequest, db: Session = Depends(get_db)):
     from backend.services.classifier import classify
     from backend.services.fields import extract
 
-    ex = extract(req.filename, req.text)
+    ex = extract(req.filename, req.text, db=db)
     cls = classify(db, req.filename, req.text, ex.values)
+    if cls.document_type:
+        ex = extract(req.filename, req.text, db=db, document_type=cls.document_type)
     merged_fields = {**ex.values, **{k: v for k, v in cls.ai_fields.items() if k not in ex.values}}
+    field_issues = field_defs.validate_fields(
+        db, cls.document_type, merged_fields, target_status="archived", evidences=ex.evidence,
+    )
     return {"rule_hits": hits,
             "extracted": {k: [v[0], v[1]] for k, v in merged_fields.items()},
+            "field_issues": field_issues,
             "result": {"document_type": cls.document_type, "category_id": cls.category_id,
                        "category_path": cls.category_path, "confidence": cls.confidence,
                        "detail": cls.detail, "ai_used": cls.ai_used, "sample_used": cls.sample_used},
-            "decision": ("auto_archive" if cls.confidence >= 0.85 else
+            "decision": ("review" if field_issues else
+                         "auto_archive" if cls.confidence >= 0.85 else
                          "review" if cls.confidence >= 0.6 else "manual")}
 
 
@@ -174,6 +225,8 @@ def learning_adopt(payload: dict, db: Session = Depends(get_db)):
     required = {"keyword", "category_id", "confidence"}
     if not required <= set(payload):
         raise HTTPException(400, "缺少字段: keyword/category_id/confidence")
+    learning_eval.capture_snapshot(db, label=f"采纳建议「{payload['keyword']}」前", reason="auto_adopt",
+                                 target_kind="classify_rule", commit=False)
     rule = adopt(db, {"keyword": payload["keyword"], "category_id": payload["category_id"],
                       "document_type": payload.get("document_type", ""),
                       "confidence": payload["confidence"]})

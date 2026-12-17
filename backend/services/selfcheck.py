@@ -313,6 +313,41 @@ def _check_interrupted() -> dict:
             "message": msg, "detail": "", "fix": "purge_recycle" if overdue else None}
 
 
+def _check_recycle_conflicts() -> dict:
+    """回收站异常记录：状态或路径与文档冲突的记录只报警，绝不自动清理。"""
+    from backend.database import SessionLocal
+    from backend.models import Document, RecycleItem, STATUS_RECYCLED
+    from backend.services.recycle import recorded_path
+
+    try:
+        recycle_root = settings.recycle_root.resolve()
+        conflicts: list[str] = []
+        with SessionLocal() as db:
+            for item in db.query(RecycleItem).all():
+                doc = db.get(Document, item.document_id) if item.document_id else None
+                reason = ""
+                if doc and doc.status != STATUS_RECYCLED:
+                    reason = f"回收项#{item.id}/文档#{doc.id}(状态:{doc.status})"
+                elif item.recycled_path:
+                    p = Path(item.recycled_path).resolve()
+                    if recycle_root not in p.parents:
+                        reason = f"回收项#{item.id}(路径越出回收站)"
+                    elif doc and recorded_path(doc).resolve() != p:
+                        reason = f"回收项#{item.id}/文档#{doc.id}(路径不一致)"
+                if reason:
+                    conflicts.append(reason)
+    except Exception as exc:  # noqa: BLE001
+        return {"key": "recycle_conflicts", "label": "回收记录一致性", "level": INFO,
+                "message": str(exc)[:100], "detail": "", "fix": None}
+    if conflicts:
+        return {"key": "recycle_conflicts", "label": "回收记录一致性", "level": WARN,
+                "message": f"发现 {len(conflicts)} 条回收记录与活跃文档或路径冲突，已禁止自动清理",
+                "detail": "；".join(conflicts[:5]) + (" …" if len(conflicts) > 5 else ""),
+                "fix": None}
+    return {"key": "recycle_conflicts", "label": "回收记录一致性", "level": OK,
+            "message": "回收记录与文档状态一致", "detail": "", "fix": None}
+
+
 def _check_bundles() -> dict:
     """归集一致性：一个合同号只该有一个业务包，带编号的归档文档都该在包里。"""
     from backend.database import SessionLocal
@@ -380,7 +415,7 @@ def run_checks(quick: bool = False) -> dict:
             "_check_missing_files", "_check_bundles")
     items: list[dict] = []
     all_fns = (_check_runtime, _check_dirs, _check_disk, _check_database, _check_fts, _check_cache,
-               _check_interrupted, _check_missing_files, _check_bundles, _check_ocr, _check_ocr_models,
+               _check_interrupted, _check_recycle_conflicts, _check_missing_files, _check_bundles, _check_ocr, _check_ocr_models,
                _check_seal, _check_ai, _check_watch, _check_email, _check_security, _check_backup,
                _check_company)
     for fn in [f for f in all_fns if not (quick and f.__name__ in slow)]:

@@ -108,7 +108,8 @@ def _where(match_type: str, pattern: str, field: str, filename: str,
     return ""
 
 
-def evaluate(db: Session, filename: str, text: str) -> list[RuleHit]:
+def evaluate(db: Session, filename: str, text: str, *,
+             rules_override: list[ClassifyRule] | None = None) -> list[RuleHit]:
     """按优先级返回命中规则（同分类只保留最高分一次，分数已含命中位置权重）。"""
     raw = text or ""
     body = evidence_text(raw)
@@ -116,7 +117,10 @@ def evaluate(db: Session, filename: str, text: str) -> list[RuleHit]:
     head = evidence_text(head_raw)
     hits: list[RuleHit] = []
     seen: set[tuple] = set()
-    rules = db.query(ClassifyRule).filter(ClassifyRule.enabled.is_(True)).order_by(ClassifyRule.priority).all()
+    if rules_override is not None:
+        rules = sorted([r for r in rules_override if r.enabled], key=lambda r: (r.priority, r.id or 0))
+    else:
+        rules = db.query(ClassifyRule).filter(ClassifyRule.enabled.is_(True)).order_by(ClassifyRule.priority).all()
     for rule in rules:
         where = _where(rule.match_type, rule.pattern, rule.field, filename, raw, head, body, head_end)
         if not where:

@@ -10,11 +10,11 @@ from backend.services.ai import AiError, _chat
 _JSON_RE = re.compile(r"\{.*\}", re.S)
 
 SCHEMA_DESCRIPTION = """【本地 SQLite 数据库只读视图与表结构】
-1. v_company_summary(company_id, standard_name, aliases, role, contract_count, total_contract_amount, total_settled_amount, total_invoiced_amount, total_received, total_paid, total_payment_amount, archived_doc_count, need_review_count, ledger_contract_count, ledger_contract_amount, ledger_settlement_total, ledger_received_total)
+1. v_company_summary(company_id, standard_name, aliases, role, contract_count, total_contract_amount, total_delivery_amount, total_settled_amount, total_invoiced_amount, total_received, total_paid, total_unknown_payment, total_payment_amount, archived_doc_count, need_review_count, ledger_contract_count, ledger_contract_amount, ledger_settlement_total, ledger_received_total)
    -- 优先使用此视图查往来单位汇总账：金额单位均为元，已分别按公司聚合，避免多表 JOIN 翻倍。
-   -- 注意：total_received 统计销售(sale)方向回单，total_paid 统计采购(purchase)方向回单，total_payment_amount 统计全部银行回单/收付款凭证总额（未区分方向时看此列）。
-2. v_contract_summary(contract_no, counterparty, counterparty_norm, direction, bundle_status, sign_date, contract_amount, settled_amount, invoiced_amount, payment_amount, doc_count)
-   -- 按合同编号聚合的合同台账摘要（bundle_status: 'open' 执行中 / 'settled' 已结清）。
+   -- 注意：total_received 统计销售(sale)方向回单，total_paid 统计采购(purchase)方向回单，total_unknown_payment 统计方向未知回单，total_payment_amount 统计全部银行回单/收付款凭证总额。
+2. v_contract_summary(contract_no, counterparty, counterparty_norm, direction, bundle_status, sign_date, contract_amount, delivery_amount, settled_amount, invoiced_amount, payment_amount, doc_count)
+   -- 合同额(contract_amount)、履约额(delivery_amount：出货/入库/提货)、结算额(settled_amount：结算单)、开票额(invoiced_amount：发票)、收付额(payment_amount)分别统计。收款仅计 sale，付款仅计 purchase。按合同编号聚合的合同台账摘要（bundle_status: 'open' 执行中 / 'settled' 已结清）。
 3. v_doc_facts(doc_id, file_name, file_path, doc_type, status, is_stamped, counterparty, counterparty_norm, our_company, contract_no, biz_date, amount, unit_price, bundle_id, bundle_role, direction, bundle_status, created_at, archived_at)
    -- 单据明细视图（已排除回收站和重复件）：
    -- doc_type 常见值：'合同','采购合同','销售合同','框架合同','补充协议','结算单','发票','银行回单','收付款凭证','出货单','入库单','提货单','订单','报价单','其他'

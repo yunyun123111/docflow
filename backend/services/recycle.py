@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.models import (
-    Document, RecycleItem, DocumentText, STATUS_ARCHIVED, STATUS_FAILED, STATUS_RECYCLED,
+    Document, RecycleItem, DocumentText, STATUS_ARCHIVED, STATUS_PROCESSING, STATUS_RECYCLED,
 )
 from backend.services.archive import (
     FileOpError, log_operation, move_file, os_remove, place_file, should_preserve_source,
@@ -52,6 +52,10 @@ def item_file_missing(item: RecycleItem) -> bool:
 
 def to_recycle(db: Session, doc: Document, reason: str = "手动删除") -> RecycleItem:
     """软删除 + 留痕。文件缺失时跳过磁盘移动，仅登记记录。"""
+    if doc.status == STATUS_PROCESSING:
+        raise RecycleError("文档正在识别中，请完成后再移入回收站")
+    if doc.status == STATUS_RECYCLED:
+        raise RecycleError("文档已在回收站")
     now = datetime.now()
     src = find_file(doc)
     target: Path | None = None
@@ -100,7 +104,22 @@ def _back_status(db: Session, doc: Document, prev: str) -> str:
     return STATUS_ARCHIVED
 
 
+def _checked_document(db: Session, item: RecycleItem) -> Document | None:
+    """旧版可能留下关联活跃文档的回收项。移动或删除磁盘文件前先核对归属。"""
+    doc = db.get(Document, item.document_id, populate_existing=True) if item.document_id else None
+    if doc and doc.status != STATUS_RECYCLED:
+        raise RecycleError("关联文档已不在回收站，已保留该记录和文件，请核对")
+    if item.recycled_path:
+        path = Path(item.recycled_path).resolve()
+        if settings.recycle_root.resolve() not in path.parents:
+            raise RecycleError("文件不在当前回收目录，已保留，请核对")
+        if doc and recorded_path(doc).resolve() != path:
+            raise RecycleError("回收文件与文档路径不一致，已保留，请核对")
+    return doc
+
+
 def restore(db: Session, item: RecycleItem) -> Document | None:
+    doc = _checked_document(db, item)
     if not item.recycled_path:
         raise RecycleError("该记录的磁盘文件早已被删除，没有可恢复的文件；可直接彻底删除清理记录")
     src = Path(item.recycled_path)
@@ -114,7 +133,6 @@ def restore(db: Session, item: RecycleItem) -> Document | None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         target = unique_filename(dst.parent, dst.name) if dst.exists() else dst
     move_file(src, target)
-    doc = db.get(Document, item.document_id) if item.document_id else None
     if doc:
         doc.current_path = str(target)
         doc.current_filename = target.name
@@ -134,10 +152,12 @@ def restore(db: Session, item: RecycleItem) -> Document | None:
 
 
 def purge(db: Session, item: RecycleItem) -> None:
+    doc = _checked_document(db, item)
+    if doc and db.query(Document).filter(Document.duplicate_primary_id == doc.id).first():
+        raise RecycleError("该文件仍是重复件或版本组的主件，请先恢复主件并撤回关联处理")
     src = Path(item.recycled_path) if item.recycled_path else None
     if src is not None and src.is_file():
         os_remove(src)
-    doc = db.get(Document, item.document_id) if item.document_id else None
     if doc:
         db.query(DocumentText).filter(DocumentText.document_id == doc.id).delete()
         db.delete(doc)
@@ -156,6 +176,7 @@ def purge_expired(db: Session) -> int:
             n += 1
         except Exception as e:  # noqa: BLE001
             logger.warning("自动清理失败 %s: %s", item.id, e)
+            db.rollback()
     if n:
         logger.info("自动清理过期回收项 %s 条", n)
     return n

@@ -133,8 +133,9 @@ def _merge_ai_fields(local: dict, ai_fields: dict) -> dict:
     return merged
 
 
-def classify(db: Session, filename: str, text: str, extracted: dict) -> Classification:
-    hits = evaluate(db, filename, text)
+def classify(db: Session, filename: str, text: str, extracted: dict, *,
+             rules_override=None, allow_ai: bool = True) -> Classification:
+    hits = evaluate(db, filename, text, rules_override=rules_override)
     rule_hit: RuleHit | None = hits[0] if hits else None
     rule_score = rule_hit.score if rule_hit else 0.0
 
@@ -164,7 +165,7 @@ def classify(db: Session, filename: str, text: str, extracted: dict) -> Classifi
     ai_score, ai_type, ai_cat, ai_used = 0.0, "", None, False
     merged_ai_fields: dict[str, tuple[str, float]] = {}
     uncertain = not hit.kind and tpl is None and max(rule_score, sample_score) < 0.75
-    if uncertain and ai_service.ai_enabled():
+    if allow_ai and uncertain and ai_service.ai_enabled():
         data = ai_service.classify(text, filename)
         if data:
             ai_used = True

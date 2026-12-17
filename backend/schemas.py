@@ -81,6 +81,24 @@ class ProcessRequest(BaseModel):
     recursive: bool = True
 
 
+class DryRunConfirmItem(BaseModel):
+    source_path: str
+    source_sha256: str
+    source_size: int = 0
+    action: str = "archive"          # archive | need_review | duplicate
+    document_type: str = ""
+    category_id: int | None = None
+    filename: str = ""               # 用户可改建议名
+    duplicate_reason: str = ""
+    target_path: str = ""
+    transfer_mode: str = ""
+
+
+class DryRunConfirmRequest(BaseModel):
+    source_dir: str | None = None
+    items: list[DryRunConfirmItem]
+
+
 class CategoryIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     parent_id: int | None = None
@@ -183,6 +201,17 @@ class BackupCreateRequest(BaseModel):
     include_documents: bool = False
 
 
+class BackupInspectRequest(BaseModel):
+    include_documents: bool = True
+    target_roots: dict[str, str] | None = None
+
+
+class BackupRestoreRequest(BaseModel):
+    include_documents: bool = True
+    target_roots: dict[str, str] | None = None
+    conflict_mode: str = "overwrite"  # overwrite | skip
+
+
 class LedgerCreateRequest(BaseModel):
     name: str
     sheet_map: dict[str, str] | None = None
@@ -203,6 +232,7 @@ class BundlePatchRequest(BaseModel):
     name: str | None = None
     note: str | None = None
     status: str | None = None
+    term_days: int | None = None
 
 
 class BundleItemsRequest(BaseModel):
@@ -247,3 +277,58 @@ class CompanyPatchRequest(BaseModel):
     standard_name: str | None = None
     aliases: str | None = None
     role: str | None = None
+
+
+class FieldDefinitionIn(BaseModel):
+    document_type: str = ""
+    name: str = Field(min_length=1, max_length=80)
+    aliases: list[str] = Field(default_factory=list)
+    field_type: str = "text"
+    unit: str = ""
+    required_when: str = "none"
+    extract_mode: str = "label"
+    extract_pattern: str = ""
+    validation_rule: dict = Field(default_factory=dict)
+    sort_order: int = 100
+    enabled: bool = True
+
+
+class RuleEvaluateRequest(BaseModel):
+    candidate_rule: RuleIn | None = None
+    rule_id: int | None = None
+    action: str = "test"
+    doc_ids: list[int] | None = None
+    document_type: str = ""
+    limit: int = 200
+
+
+class RuleApplyRequest(BaseModel):
+    candidate_rule: RuleIn | None = None
+    rule_id: int | None = None
+    action: str = "apply"
+    label: str = ""
+    eval_summary: dict | None = None
+
+
+class SnapshotCreateRequest(BaseModel):
+    label: str = "手动配置快照"
+
+
+class TodoRecheckRequest(BaseModel):
+    todo_key: str = ""
+    todo_keys: list[str] | None = None
+    as_of: str = ""
+
+
+class TodoCloseRequest(BaseModel):
+    todo_key: str
+    note: str = ""
+    as_of: str = ""
+
+
+class TodoReopenRequest(BaseModel):
+    todo_key: str
+
+
+class ContractTermPatchRequest(BaseModel):
+    term_days: int = Field(ge=0, le=3650)

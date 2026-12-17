@@ -53,7 +53,8 @@ async function purge(it: any) {
 async function empty() {
   await ElMessageBox.confirm('清空整个回收站？此操作不可恢复！', '危险', { type: 'error' })
   const r: any = await http.post('/recycle/empty', null, { params: { confirm: true } })
-  ElMessage.success(`已清除 ${r.purged} 项`)
+  if (r.errors?.length) ElMessage.warning(`已清除 ${r.purged} 项，保留 ${r.errors.length} 项。${r.errors[0].error}`)
+  else ElMessage.success(`已清除 ${r.purged} 项`)
   load()
 }
 

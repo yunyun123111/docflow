@@ -70,14 +70,14 @@ def _quick_template(query: str) -> dict | None:
                 "FROM v_doc_facts "
                 "WHERE status = 'archived' "
                 "AND doc_type IN ('银行回单', '收付款凭证') "
-                "AND (direction = 'sale' OR direction = '') "
+                "AND direction = 'sale' "
                 "AND biz_date LIKE strftime('%Y-%m', 'now', 'localtime') || '%'"
             ),
             "evidence_sql": (
                 "SELECT doc_id FROM v_doc_facts "
                 "WHERE status = 'archived' "
                 "AND doc_type IN ('银行回单', '收付款凭证') "
-                "AND (direction = 'sale' OR direction = '') "
+                "AND direction = 'sale' "
                 "AND biz_date LIKE strftime('%Y-%m', 'now', 'localtime') || '%' "
                 "ORDER BY biz_date DESC, doc_id DESC LIMIT 100"
             ),

@@ -18,8 +18,10 @@ _LONG_PREFIX = "\\\\?\\"
 def fs_path(p) -> str:
     r"""长路径（>240）自动加 \\?\ 前缀，Windows 下不再受 260 限制。"""
     s = str(p)
-    if os.name == "nt" and len(s) >= 240 and not s.startswith(_LONG_PREFIX):
-        s = _LONG_PREFIX + (s[2:] if s[1:3] in (":\\", ":/") else s.replace("/", "\\"))
+    if os.name == "nt" and not s.startswith((_LONG_PREFIX, "\\\\.\\")):
+        absolute = os.path.abspath(s)
+        if len(absolute) >= 240:
+            return _LONG_PREFIX + ("UNC\\" + absolute[2:] if absolute.startswith("\\\\") else absolute)
     return s
 
 
@@ -28,14 +30,17 @@ def safe_filename(name: str, ext: str = "", max_len: int = 120) -> str:
     stem = _ILLEGAL.sub("_", (name or "").strip()).strip(" ._")
     if not stem:
         stem = "未命名"
-    stem = stem[:max_len]
-    if stem.upper().split(".")[0] in _RESERVED:
-        stem = "_" + stem
     ext = (ext or "").lower().strip()
     if ext and not ext.startswith("."):
         ext = "." + ext
     ext = _ILLEGAL.sub("", ext)[:12]
-    return stem + ext
+    # 渲染好的模板名、用户输入和批次原名都可能已经含扩展名。
+    while ext and stem.lower().endswith(ext):
+        stem = stem[:-len(ext)].rstrip(" .")
+    stem = stem[:max_len].rstrip(" .")
+    if stem.upper().split(".")[0] in _RESERVED:
+        stem = "_" + stem
+    return (stem or "未命名") + ext
 
 
 def unique_filename(dir_path: Path, name: str) -> Path:

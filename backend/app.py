@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.config import VERSION, settings
 from backend.database import init_db
-from backend.services import brand, brand_guard
+from backend.services import brand, brand_guard, maintenance
 from backend.security import require_access
 from backend.utils.logger import get_logger, setup_logging
 
@@ -40,12 +40,15 @@ def _maintenance_loop() -> None:
         try:
             day = time.strftime("%Y-%m-%d")
             if day != last_day:
-                last_day = day
-                with SessionLocal() as db:
+                with maintenance.access(), SessionLocal() as db:
                     from backend.services import backup, recycle
 
                     recycle.purge_expired(db)
                     backup.auto_backup_tick()
+                    last_day = day
+        except maintenance.Busy:
+            stop.wait(10)
+            continue
         except Exception:  # noqa: BLE001
             logger.exception("维护任务异常")
         stop.wait(3600)
@@ -144,6 +147,30 @@ async def _brand_guard_middleware(request, call_next):
     return HTMLResponse(_block_page(msg), status_code=403, headers=headers)
 
 
+@app.middleware("http")
+async def _coordinate_data(request, call_next):
+    path = request.url.path
+    if not path.startswith("/api/"):
+        return await call_next(request)
+    exclusive = (
+        path.startswith(("/api/backup/restore", "/api/backup/create", "/api/organize/confirm",
+                         "/api/duplicates/primary", "/api/organize/undo",
+                         "/api/duplicates/undo/",
+                         "/api/processing/dry-run/confirm"))
+        or (path.startswith("/api/processing/jobs/") and path.endswith("/undo"))
+        or (path.startswith("/api/logs/") and path.endswith("/undo"))
+    )
+    try:
+        with maintenance.access(exclusive):
+            if exclusive:
+                from backend.services.pipeline import pipeline
+                if pipeline.has_running():
+                    raise maintenance.Busy("请等待整理任务完成后再操作")
+            return await call_next(request)
+    except maintenance.Busy as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+
 def _include(router):
     if router.prefix == "/api/auth":
         app.include_router(router)
@@ -152,12 +179,12 @@ def _include(router):
 
 
 from backend.api import (  # noqa: E402
-    auth, backup, bundles, catalog, dashboard, documents, logs, memory, preview, processing,
-    reconciliation, recycle, review, rules, settings as settings_api, smart_search, system,
+    auth, backup, bundles, catalog, dashboard, documents, duplicates, logs, memory, preview, processing,
+    reconciliation, recycle, review, rules, settings as settings_api, smart_search, system, workspace,
 )
 
-for mod in (auth, system, documents, preview, processing, review, catalog, rules, memory,
-            recycle, backup, bundles, reconciliation, smart_search, settings_api, dashboard, logs):
+for mod in (auth, system, documents, duplicates, preview, processing, review, catalog, rules, memory,
+            recycle, backup, bundles, reconciliation, smart_search, settings_api, dashboard, logs, workspace):
     _include(mod.router)
 
 

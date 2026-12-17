@@ -1,10 +1,11 @@
-"""字段提取：公司名称 / 日期 / 编号 / 金额（纯规则、零 token）。"""
+"""字段提取：公司、日期、编号、金额和数量（纯规则、零 token）。"""
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
 
 from backend.config import settings
+from backend.services import quantities
 
 FIELD_COMPANY = "公司名称"
 FIELD_CONTRACT_NO = "合同编号"
@@ -13,6 +14,10 @@ FIELD_AMOUNT = "金额"
 FIELD_COUNTERPARTY = "对方单位"
 FIELD_UNIT_PRICE = "单价"
 FIELD_DOC_NO = "单据编号"
+FIELD_QUANTITY = "数量"
+FIELD_QUANTITY_UNIT = "数量单位"
+FIELD_VESSEL = "船名"
+FIELD_GOODS = "货名"
 
 
 @dataclass
@@ -94,7 +99,7 @@ _AMOUNT_TAIL = (r"\s*(?:[（(][^（）()]{0,14}[)）]?)?\s*[为:：]?\s*[¥￥]?
 # 不含税总额不是结算依据：对账比的是含税总额，取错口径差的就是那笔税额。
 # 「累计结算金额」不进强档：归集要把同类单据的金额相加，取累计值会让多张结算单重复计数。
 _AMOUNT_STRONG_RE = re.compile(
-    r"(?<!不含税)(?:合同总金额|合同总价款|合同总价|合同金额|价税合计|结算总金额)"
+    r"(?<!不含税)(?<!累计)(?:合同总金额|合同总价款|合同总价|合同金额|价税合计|最终结算金额|结算总金额|结算金额)"
     + _AMOUNT_TAIL, re.I)
 _AMOUNT_MEDIUM_RE = re.compile(r"(?<!不含税)(?:总金额|合计金额|金额合计|总额)" + _AMOUNT_TAIL, re.I)
 _AMOUNT_WEAK_RE = re.compile(r"(?<!不含税)(?:金额|总价|价款|货款)" + _AMOUNT_TAIL, re.I)
@@ -119,10 +124,30 @@ _CLAUSE_BREAK_RE = re.compile(r"[。；;！!？?]")
 # 金额后面紧跟 /元·每 的就是单价，不能当总额用
 _UNIT_TAIL_RE = re.compile(r"^(?:元|圆)?\s*[/·每]")
 _UNIT_PRICE_RE = re.compile(
-    r"([\d,]+(?:\.\d{1,4})?)\s*(?:元|人民币)\s*[/·每]\s*(?:湿)?(?:吨|公斤|千克|立方米|方|箱|件|台|张|度|米)")
+    r"([\d,]+(?:\.\d{1,4})?)\s*(?:元|人民币)\s*[/·每]\s*((?:湿|干)?(?:吨|公斤|千克|立方米|方|箱|件|台|张|度|米))")
 # 合同常常只写单价与数量，总额要自己算；数量口径只认这几个单位，且必须唯一，宁缺毋滥
-_QTY_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*(?:湿)?(?:吨|公斤|千克|立方米|方|箱|件|台|张)")
-_QTY_LABELED_RE = re.compile(r"(?:合同数量|数量|重量|吨数)[为:：\s]*([\d,]+(?:\.\d+)?)")
+_QTY_NUMBER = r"(?<![\d.,，\-−])(?:\d{1,3}(?:[,，]\d{3})+|\d+)(?:\.\d+)?(?![\d.,，])"
+_QTY_UNIT = r"(?:湿吨|干吨|千克|公斤|立方米|吨|克|方|箱|件|台|张|套|个|袋|包|米|升|WMT\b|DMT\b|KG\b|TON\b|T\b|M[³3]\b)"
+_QTY_LABEL_RE = re.compile(
+    r"(?P<label>(?:本次|本批|本期|最终|实际|合计|总)?(?:结算数量|结算重量|结算量|交货数量|交货量|提货数量|提货量|"
+    r"出库数量|入库数量|实收数量|实发数量|实提数量|实提量|实收量|净重|净重量|合同数量|约定数量|采购数量|销售数量|数量合计|总数量|"
+    r"数量|重量|吨数))"
+    r"\s*(?:[（(]\s*(?P<header_unit>" + _QTY_UNIT + r")\s*[)）])?\s*[为是:：=]*\s*"
+    r"(?P<number>" + _QTY_NUMBER + r")"
+    r"(?:\s*(?:(?:±|\+/-)\s*\d+(?:\.\d+)?\s*[%％]\s*)?(?P<unit>" + _QTY_UNIT + r"))?", re.I)
+_QTY_BARE_RE = re.compile(r"(?P<number>" + _QTY_NUMBER + r")\s*(?P<unit>" + _QTY_UNIT + r")", re.I)
+_QTY_AVOID_RE = re.compile(r"累计|累积|毛重|皮重|扣重|每批|每次|每天|每车|每件|每箱|每吨|已开票|已开|尚欠|剩余|还应|不少于|不超过|最多|最少")
+_VESSEL_LABELS = ("船名", "船舶名称", "船只", "轮船", "船号", "Vessel", "M/V")
+_VESSEL_AVOID_RE = re.compile(r"^(?:本轮|首轮|一轮|二轮|三轮|车轮|齿轮|货轮|海轮|油轮|散货轮|拖轮)$")
+_GOODS_LABELS = ("货物或应税劳务名称", "货物名称", "货名", "品名", "品种", "矿种", "标的物", "标的", "商品名称")
+_GOODS_AVOID_RE = re.compile(r"(?:金额|单价|数量|合计|总计|日期|编号|税率|税额|货款|信息|账号|开户行|地址|电话)$")
+_QTY_EXEC_LABEL_RE = re.compile(
+    r"最终结算数量|结算数量|结算重量|结算量|实提数量|实提量|实收数量|实收量|实发数量|实际数量|交货数量|交货量|提货数量|提货量|出库数量|入库数量|净重|净重量"
+)
+_QTY_CONTRACT_LABEL_RE = re.compile(r"合同数量|约定数量|采购数量|销售数量")
+_UNIT_PRICE_STRONG_RE = re.compile(r"最终结算单价|最终单价|结算单价|实际单价")
+_UNIT_PRICE_WEAK_RE = re.compile(r"临时单价|暂定单价|参考单价|不含税")
+_SKIP_TEXT_VALS = {"无", "空", "待定", "略", "见附表", "见附件", "详见附件", "—", "-", "--", "/"}
 # 当事方标签：中文标签后的冒号/空格可有可无；To/From/致 必须带显式分隔符且整词匹配，
 # 否则「双方一致同意严格遵守本合同」里的「致」会把半句条款当成公司名（真实翻车样本）。
 _COMPANY_TAIL = r"[\u4e00-\u9fa5A-Za-z0-9（）()]{4,40}?(?:公司|集团|银行|厂|中心|事务所|研究院|设计院|合作社)"
@@ -306,32 +331,266 @@ def _no_candidates(filename: str, body: str) -> list[Candidate]:
     return sorted(out.values(), key=lambda c: (-c.score, c.where != "text", c.start))
 
 
-def _unit_price_candidate(body: str) -> Candidate | None:
-    m = _UNIT_PRICE_RE.search(body)
-    if not m:
-        return None
-    v = _norm_num(m.group(1))
-    if v is None or v <= 0:
-        return None
-    value = f"{v:.4f}".rstrip("0").rstrip(".")
-    return Candidate(value, 0.85, "unit_price", m.start(), m.end(), "text",
-                     _snippet(body, m.start(), m.end()))
+def _unit_price_candidates(body: str) -> list[tuple[Candidate, str]]:
+    out: list[tuple[Candidate, str]] = []
+    for m in _UNIT_PRICE_RE.finditer(body):
+        v = _norm_num(m.group(1))
+        if v is None or v <= 0:
+            continue
+        value = f"{v:.4f}".rstrip("0").rstrip(".")
+        ctx = body[max(0, m.start() - 18):m.start()]
+        if _UNIT_PRICE_STRONG_RE.search(ctx):
+            score = 0.92
+        elif _UNIT_PRICE_WEAK_RE.search(ctx):
+            score = 0.75
+        else:
+            score = 0.85
+        cand = Candidate(value, score, "unit_price", m.start(), m.end(), "text",
+                         _snippet(body, m.start(), m.end()))
+        out.append((cand, (m.group(2) or "").strip()))
+    out.sort(key=lambda pair: (-pair[0].score, pair[0].start))
+    return out
+
+
+def _unit_price_candidate(body: str) -> tuple[Candidate, str] | None:
+    cands = _unit_price_candidates(body)
+    return cands[0] if cands else None
 
 
 def _pick_unit_price(body: str) -> tuple[str, float] | None:
     got = _unit_price_candidate(body)
-    return (got.value, got.score) if got else None
+    return (got[0].value, got[0].score) if got else None
 
 
-def _derive_total(unit: float, body: str) -> tuple[str, float] | None:
+def _norm_num_str(raw: str) -> str:
+    return re.sub(r"[,，\s]+", "", raw or "")
+
+
+def _clean_text_val(raw: str, *, vessel: bool = False) -> str:
+    s = re.sub(r"\s+", " ", (raw or "").strip()).strip("：:，,;；。\"'（）()【】[] ")
+    if vessel:
+        s = re.split(r"\s*(?:航次|Voy|V\.)[：:\sA-Za-z0-9\-]*$", s, flags=re.I)[0].strip()
+    else:
+        s = re.split(r"\s+(?:数量|单价|规格|型号|金额|重量|品位|合计)[：:\s\d]", s)[0].strip()
+    if not s or s in _SKIP_TEXT_VALS:
+        return ""
+    return s[:80]
+
+
+def _label_pattern(labels: list[str]) -> str:
+    ordered = sorted({l.strip() for l in labels if l and l.strip()}, key=len, reverse=True)
+    return "|".join(re.escape(l) for l in ordered)
+
+
+def _quantity_candidates(body: str, extra_aliases: list[str] | None = None,
+                         document_type: str = "") -> list[tuple[Candidate, str]]:
+    """提取数量与单位：结算/实提等履约量与合同量分级计分；无标签时仅当全文数量唯一才采信。"""
+    labeled: list[tuple[Candidate, str]] = []
+    seen_spans: set[tuple[int, int]] = set()
+    regexes: list[tuple[re.Pattern, float, str]] = [(_QTY_LABEL_RE, 0.88, "qty_label")]
+    if extra_aliases:
+        pat = _label_pattern(extra_aliases)
+        if pat:
+            rx = re.compile(
+                r"(?P<label>" + pat + r")"
+                r"\s*(?:[（(]\s*(?P<header_unit>" + _QTY_UNIT + r")\s*[)）])?\s*[为是:：=]*\s*"
+                r"(?P<number>" + _QTY_NUMBER + r")"
+                r"(?:\s*(?:(?:±|\+/-)\s*\d+(?:\.\d+)?\s*[%％]\s*)?(?P<unit>" + _QTY_UNIT + r"))?",
+                re.I,
+            )
+            regexes.append((rx, 0.86, "qty_alias"))
+
+    is_contract = "合同" in (document_type or "")
+    for rx, base_score, kind in regexes:
+        for m in rx.finditer(body):
+            span = (m.start("number"), m.end("number"))
+            if span in seen_spans:
+                continue
+            label_text = m.group("label") or ""
+            prefix = body[max(0, m.start() - 8):m.start()]
+            if _QTY_AVOID_RE.search(prefix) or _QTY_AVOID_RE.search(label_text):
+                continue
+            num_str = _norm_num_str(m.group("number"))
+            num_val = _norm_num(num_str)
+            if num_val is None or num_val <= 0:
+                continue
+            if _QTY_EXEC_LABEL_RE.search(label_text):
+                score = 0.88 if is_contract else 0.94
+            elif _QTY_CONTRACT_LABEL_RE.search(label_text):
+                score = 0.91 if is_contract else 0.85
+            else:
+                score = base_score
+            gd = m.groupdict()
+            unit = (gd.get("unit") or gd.get("header_unit") or "").strip()
+            seen_spans.add(span)
+            cand = Candidate(num_str, score, kind, m.start(), m.end(), "text",
+                             _snippet(body, m.start(), m.end()))
+            labeled.append((cand, unit))
+
+    if labeled:
+        labeled.sort(key=lambda pair: (-pair[0].score, pair[0].start))
+        return labeled
+
+    # 表格型写法（如发票明细：单位 数量 单价 金额 / 湿吨 10000 799.05）
+    tbl_m = re.search(
+        r"单位\s+数量\s+单价[^\r\n]*\r?\n\s*[^\r\n]*?\b(" + _QTY_UNIT + r")\s+(" + _QTY_NUMBER + r")\b",
+        body, re.I,
+    )
+    if tbl_m:
+        num_str = _norm_num_str(tbl_m.group(2))
+        if (_norm_num(num_str) or 0) > 0:
+            cand = Candidate(num_str, 0.82, "qty_table", tbl_m.start(), tbl_m.end(), "text",
+                             _snippet(body, tbl_m.start(), tbl_m.end()))
+            return [(cand, tbl_m.group(1).strip())]
+
+    bare: list[tuple[Candidate, str]] = []
+    for m in _QTY_BARE_RE.finditer(body):
+        prefix = body[max(0, m.start() - 12):m.start()]
+        if _QTY_AVOID_RE.search(prefix) or re.search(r"[/·每]\s*$", prefix):
+            continue
+        num_str = _norm_num_str(m.group("number"))
+        num_val = _norm_num(num_str)
+        if num_val is None or num_val <= 0:
+            continue
+        cand = Candidate(num_str, 0.68, "qty_bare", m.start(), m.end(), "text",
+                         _snippet(body, m.start(), m.end()))
+        bare.append((cand, (m.group("unit") or "").strip()))
+
+    distinct_vals = {c.value for c, _ in bare}
+    return bare if len(distinct_vals) == 1 else []
+
+
+def _vessel_candidates(body: str, aliases: list[str] | None = None) -> list[Candidate]:
+    labels = list(_VESSEL_LABELS) + [a for a in (aliases or []) if a not in _VESSEL_LABELS]
+    pat = _label_pattern(labels)
+    rx = re.compile(
+        r"(?:" + pat + r")(?:[ \t]*/[ \t]*航次)?(?:[ \t]*[：:=]+[ \t]*|[ \t]+)([^\r\n，,;；。]{2,40})",
+        re.I,
+    )
+    out: list[Candidate] = []
+    seen: set[str] = set()
+    for m in rx.finditer(body):
+        val = _clean_text_val(m.group(1), vessel=True)
+        if not val or val in seen or _VESSEL_AVOID_RE.match(val):
+            continue
+        seen.add(val)
+        out.append(Candidate(val, 0.85, "vessel_label", m.start(), m.end(), "text",
+                             _snippet(body, m.start(), m.end())))
+    if not out:
+        for m in re.finditer(r"[“\"'「]([\u4e00-\u9fa5A-Za-z0-9]{2,12}轮)[”\"'」]", body):
+            val = _clean_text_val(m.group(1), vessel=True)
+            if not val or val in seen or _VESSEL_AVOID_RE.match(val):
+                continue
+            seen.add(val)
+            out.append(Candidate(val, 0.78, "vessel_quoted", m.start(), m.end(), "text",
+                                 _snippet(body, m.start(), m.end())))
+    return out
+
+
+def _goods_candidates(body: str, aliases: list[str] | None = None) -> list[Candidate]:
+    labels = list(_GOODS_LABELS) + [a for a in (aliases or []) if a not in _GOODS_LABELS]
+    pat = _label_pattern(labels)
+    rx = re.compile(r"(?:" + pat + r")[ \t]*[：:=]+[ \t]*([^\r\n，,;；。]{1,40})", re.I)
+    out: list[Candidate] = []
+    seen: set[str] = set()
+    for m in rx.finditer(body):
+        val = _clean_text_val(m.group(1))
+        if not val or val in seen or _GOODS_AVOID_RE.search(val):
+            continue
+        seen.add(val)
+        out.append(Candidate(val, 0.85, "goods_label", m.start(), m.end(), "text",
+                             _snippet(body, m.start(), m.end())))
+    if not out:
+        tbl_m = re.search(
+            r"(?:货物或应税劳务名称|货物名称|品名)[ \t]+规格型号[ \t]+单位[ \t]+数量[^\r\n]*\r?\n[ \t]*([^\s\d][^\s]{1,30})",
+            body,
+        )
+        if tbl_m:
+            val = _clean_text_val(tbl_m.group(1))
+            if val and not _GOODS_AVOID_RE.search(val):
+                out.append(Candidate(val, 0.82, "goods_table", tbl_m.start(), tbl_m.end(), "text",
+                                     _snippet(body, tbl_m.start(), tbl_m.end())))
+    if not out:
+        inline_m = re.search(
+            _QTY_NUMBER + r"[ \t]*(?:湿吨|干吨|千克|公斤|吨)[ \t]*([A-Za-z0-9\u4e00-\u9fa5]{1,16}?(?:粉|矿|煤|焦|钢|板|卷|铝|铜|铁|砂|石|渣|粒|块))(?![\u4e00-\u9fa5A-Za-z0-9])",
+            body,
+        )
+        if inline_m:
+            val = _clean_text_val(inline_m.group(1))
+            if val and not _GOODS_AVOID_RE.search(val):
+                out.append(Candidate(val, 0.75, "goods_inline", inline_m.start(), inline_m.end(), "text",
+                                     _snippet(body, inline_m.start(), inline_m.end())))
+    return out
+
+
+def _custom_candidates(body: str, defn: dict) -> list[Candidate]:
+    mode = defn.get("extract_mode", "label")
+    pattern = (defn.get("extract_pattern") or "").strip()
+    ftype = defn.get("field_type", "text")
+    out: list[Candidate] = []
+    seen: set[str] = set()
+    if mode == "regex" and pattern:
+        try:
+            rx = re.compile(pattern, re.I)
+        except re.error:
+            return []
+        for m in rx.finditer(body):
+            raw = m.group(1) if rx.groups >= 1 else m.group(0)
+            val = _norm_num_str(raw) if ftype in ("number", "money", "quantity") else _clean_text_val(raw)
+            if not val or val in seen:
+                continue
+            seen.add(val)
+            out.append(Candidate(val, 0.85, "custom_regex", m.start(), m.end(), "text",
+                                 _snippet(body, m.start(), m.end())))
+        return out
+
+    labels = [defn["name"], *(defn.get("aliases") or [])]
+    pat = _label_pattern(labels)
+    if not pat:
+        return []
+    if ftype in ("number", "money", "quantity"):
+        rx = re.compile(r"(?:" + pat + r")\s*[：:=\s]*(" + _QTY_NUMBER + r")", re.I)
+    else:
+        rx = re.compile(r"(?:" + pat + r")[ \t]*[：:=]+[ \t]*([^\r\n，,;；。]{1,60})", re.I)
+    for m in rx.finditer(body):
+        raw = m.group(1)
+        if ftype == "date":
+            dm = _DATE_RE.search(raw)
+            if not dm or not _valid_ymd(dm.group(1), dm.group(2), dm.group(3)):
+                continue
+            val = f"{dm.group(1)}-{int(dm.group(2)):02d}-{int(dm.group(3)):02d}"
+        else:
+            val = _norm_num_str(raw) if ftype in ("number", "money", "quantity") else _clean_text_val(raw)
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append(Candidate(val, 0.82, "custom_label", m.start(), m.end(), "text",
+                             _snippet(body, m.start(), m.end())))
+    return out
+
+
+def _derive_total(unit: float, body: str, price_unit: str = "") -> tuple[str, float] | None:
     """没有明示总额时用单价×数量补：合同只写「799.05元/湿吨 + 10000吨」也要有金额可核。
 
     数量必须唯一（带标签的数量优先），否则宁可空着——凑出来的总额会让对账报出假的「金额不符」。
     """
-    if unit <= 0:
+    if unit <= 0 or not price_unit:
         return None
-    for rx in (_QTY_LABELED_RE, _QTY_RE):
-        vals = {v for v in (_norm_num(x) for x in rx.findall(body)) if v}
+    for rx in (_QTY_LABEL_RE, _QTY_BARE_RE):
+        matches = []
+        for m in rx.finditer(body):
+            v = _norm_num(m.group("number"))
+            if not v:
+                continue
+            gd = m.groupdict()
+            qunit = (gd.get("unit") or gd.get("header_unit") or "").strip()
+            if not qunit:
+                continue
+            converted = quantities.convert_for_price(str(v), qunit, price_unit)
+            if converted is None:
+                return None
+            matches.append(float(converted))
+        vals = set(matches)
         if len(vals) == 1:
             qty = vals.pop()
             if qty > 1:
@@ -350,17 +609,33 @@ def _evidence(cands: list[Candidate], chosen: Candidate) -> dict:
                             "where": c.where, "snippet": c.snippet} for c in cands[:6]]}
 
 
-def extract(filename: str, text: str) -> Extracted:
+def extract(filename: str, text: str, db=None, document_type: str = "") -> Extracted:
+    from backend.services import field_defs
+
+    states = field_defs.definition_states(db, document_type)
+    defs = [d for d in states if d.get("enabled", True)]
+    def_map = {d["name"]: d for d in defs}
     values: dict[str, tuple[str, float]] = {}
     evidence: dict[str, dict] = {}
     body = text or ""
 
-    def put(name: str, cands: list[Candidate], chosen: Candidate | None = None) -> None:
+    def put(name: str, cands: list[Candidate], chosen: Candidate | None = None,
+            extra_ev: dict | None = None) -> None:
+        defn = def_map.get(name)
+        if defn is None or defn.get("extract_mode") == "manual":
+            return
         pick = chosen or (cands[0] if cands else None)
         if pick is None:
             return
         values[name] = (pick.value, pick.score)
-        evidence[name] = _evidence(cands, pick)
+        ev = _evidence(cands, pick)
+        if extra_ev:
+            ev.update(extra_ev)
+        evidence[name] = ev
+
+    def builtin_allowed(name: str) -> bool:
+        defn = def_map.get(name)
+        return defn is not None and defn.get("extract_mode") != "manual"
 
     put(FIELD_DATE, _date_candidates(filename, body))
     put(FIELD_CONTRACT_NO, _no_candidates(filename, body))
@@ -372,11 +647,17 @@ def extract(filename: str, text: str) -> Extracted:
                                          _snippet(body, dm.start(), dm.end()))])
 
     scoped = body[:6000]
-    unit_c = _unit_price_candidate(scoped)
+    unit_pairs = _unit_price_candidates(scoped) if builtin_allowed(FIELD_UNIT_PRICE) else []
+    unit_c, price_unit = unit_pairs[0] if unit_pairs else (None, "")
     if unit_c:
-        put(FIELD_UNIT_PRICE, [unit_c])
+        put(FIELD_UNIT_PRICE, [c for c, _ in unit_pairs], unit_c,
+            extra_ev={"unit": price_unit} if price_unit else None)
 
-    derived = _derive_total(_norm_num(unit_c.value) or 0.0, scoped) if unit_c else None
+    can_derive_total = all(builtin_allowed(name) for name in (
+        FIELD_AMOUNT, FIELD_UNIT_PRICE, FIELD_QUANTITY, FIELD_QUANTITY_UNIT,
+    ))
+    derived = (_derive_total(_norm_num(unit_c.value) or 0.0, scoped, price_unit)
+               if unit_c and can_derive_total else None)
     amounts = _amount_candidates(scoped)
     if not amounts and derived:
         amounts = [Candidate(derived[0], derived[1], "derived",
@@ -389,6 +670,34 @@ def extract(filename: str, text: str) -> Extracted:
         amounts.sort(key=lambda c: (-c.score, c.start))
     if amounts:
         put(FIELD_AMOUNT, amounts)
+
+    # 优先业务字段：数量 / 数量单位 / 船名 / 货名
+    qty_def = def_map.get(FIELD_QUANTITY)
+    if qty_def and qty_def.get("extract_mode") != "manual":
+        qty_pairs = _quantity_candidates(scoped, (qty_def or {}).get("aliases"), document_type=document_type)
+        if qty_pairs:
+            qty_cands = [c for c, _ in qty_pairs]
+            top_cand, top_unit = qty_pairs[0]
+            extra_ev = {}
+            if top_unit:
+                extra_ev["unit"] = top_unit
+                target_unit = (qty_def or {}).get("unit") or ""
+                norm = (quantities.convert(top_cand.value, top_unit, target_unit)
+                        if target_unit else quantities.normalized(top_cand.value, top_unit))
+                if norm is not None:
+                    extra_ev["normalized"] = {"value": quantities.format_number(norm[0]), "unit": norm[1]}
+            put(FIELD_QUANTITY, qty_cands, top_cand, extra_ev=extra_ev)
+            if top_unit and (def_map.get(FIELD_QUANTITY_UNIT, {}).get("extract_mode") != "manual"):
+                put(FIELD_QUANTITY_UNIT, [Candidate(top_unit, top_cand.score, "qty_unit",
+                                                    top_cand.start, top_cand.end, "text", top_cand.snippet)])
+
+    vessel_def = def_map.get(FIELD_VESSEL)
+    if vessel_def and vessel_def.get("extract_mode") != "manual":
+        put(FIELD_VESSEL, _vessel_candidates(scoped, (vessel_def or {}).get("aliases")))
+
+    goods_def = def_map.get(FIELD_GOODS)
+    if goods_def and goods_def.get("extract_mode") != "manual":
+        put(FIELD_GOODS, _goods_candidates(scoped, (goods_def or {}).get("aliases")))
 
     party_ms = _party_matches(scoped)
     parties = [n for n, _ in party_ms]
@@ -415,5 +724,32 @@ def extract(filename: str, text: str) -> Extracted:
         second = next((x for x in parties[1:] if not _same_company(x, parties[0])), "")
         if second:
             put(FIELD_COMPANY, party_cands, chosen_party(second, 0.6))
+
+    # 按单据类型配置的自定义字段 / 自定义提取规则（保留已有内置，或正则覆写/补充别名）
+    builtin_names = {
+        FIELD_COMPANY, FIELD_CONTRACT_NO, FIELD_DATE, FIELD_AMOUNT,
+        FIELD_COUNTERPARTY, FIELD_UNIT_PRICE, FIELD_DOC_NO,
+        FIELD_QUANTITY, FIELD_QUANTITY_UNIT, FIELD_VESSEL, FIELD_GOODS,
+    }
+    for defn in defs:
+        fname = defn["name"]
+        mode = defn.get("extract_mode", "label")
+        if mode == "manual":
+            values.pop(fname, None)
+            evidence.pop(fname, None)
+            continue
+        if fname in builtin_names:
+            if mode == "regex" and defn.get("extract_pattern"):
+                cands = _custom_candidates(scoped, defn)
+                if cands:
+                    put(fname, cands)
+            elif mode == "label" and fname not in values:
+                cands = _custom_candidates(scoped, defn)
+                if cands:
+                    put(fname, cands)
+            continue
+        cands = _custom_candidates(scoped, defn)
+        if cands:
+            put(fname, cands)
 
     return Extracted(values=values, evidence=evidence)

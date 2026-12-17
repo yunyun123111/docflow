@@ -5,7 +5,11 @@
 """
 from __future__ import annotations
 
+import csv
+import io
+
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from backend.config import settings
@@ -19,6 +23,7 @@ from backend.services import bundles as svc
 from backend.services.archive import log_operation
 from backend.services.bundles import BundleError
 from backend.utils.logger import get_logger
+from backend.utils.spreadsheet import append_text_safe, csv_safe_row
 
 router = APIRouter(prefix="/api/bundles", tags=["bundles"])
 logger = get_logger("api.bundles")
@@ -99,6 +104,55 @@ def patch_item(item_id: int, req: BundleItemPatchRequest, db: Session = Depends(
         raise HTTPException(400, str(e)) from e
 
 
+@router.get("/{bundle_id}/export")
+def export_bundle(bundle_id: int, fmt: str = "csv", db: Session = Depends(get_db)):
+    try:
+        detail = svc.get_bundle_detail(db, bundle_id)
+    except BundleError as e:
+        raise HTTPException(404, str(e)) from e
+
+    headers = ["合同编号", "分组角色", "单据角色", "文件名", "单据类型", "状态", "日期", "货名", "船名", "数量", "数量单位", "单价", "金额"]
+    rows: list[list[str]] = []
+    for g in detail.get("groups") or []:
+        cno = g.get("contract_no", "")
+        for kind_label, key in (("合同锚点", "anchors"), ("随附单据", "attachments")):
+            for item in g.get(key) or []:
+                rows.append([
+                    cno, kind_label, item.get("role", ""), item.get("filename", ""),
+                    item.get("document_type", ""), item.get("status", ""),
+                    item.get("doc_date", ""), item.get("goods", ""), item.get("vessel", ""),
+                    str(item.get("quantity") or ""), item.get("quantity_unit", ""),
+                    str(item.get("unit_price") or ""), str(item.get("amount") or ""),
+                ])
+
+    if fmt == "xlsx":
+        from openpyxl import Workbook
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "业务包明细"
+        append_text_safe(ws, headers)
+        for r in rows:
+            append_text_safe(ws, r)
+        buf = io.BytesIO()
+        wb.save(buf)
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename=\"bundle_{bundle_id}.xlsx\""},
+        )
+
+    sbuf = io.StringIO()
+    writer = csv.writer(sbuf)
+    writer.writerow(csv_safe_row(headers))
+    writer.writerows(csv_safe_row(r) for r in rows)
+    return Response(
+        content=("\ufeff" + sbuf.getvalue()).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename=\"bundle_{bundle_id}.csv\""},
+    )
+
+
 @router.get("/{bundle_id}")
 def bundle_detail(bundle_id: int, db: Session = Depends(get_db)):
     try:
@@ -122,6 +176,10 @@ def patch_bundle(bundle_id: int, req: BundlePatchRequest, db: Session = Depends(
         if req.status not in ("open", "settled"):
             raise HTTPException(400, "status 只能是 open / settled")
         bundle.status = req.status
+    if req.term_days is not None:
+        if req.term_days < 0 or req.term_days > 3650:
+            raise HTTPException(400, "term_days 必须在 0 到 3650 之间")
+        bundle.term_days = None if req.term_days == 0 else int(req.term_days)
     db.commit()
     return svc.get_bundle_detail(db, bundle_id)
 

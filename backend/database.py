@@ -101,6 +101,11 @@ LEFT JOIN document_fields df ON df.document_id = d.id
 LEFT JOIN bundle_items bi ON bi.document_id = d.id
 LEFT JOIN bundles b ON b.id = bi.bundle_id
 WHERE d.status NOT IN ('recycled', 'duplicate')
+  AND d.duplicate_primary_id IS NULL
+  AND (d.status <> 'archived' OR d.sha256 = '' OR d.sha256 IS NULL OR NOT EXISTS (
+      SELECT 1 FROM documents same WHERE same.status = 'archived'
+        AND same.sha256 = d.sha256 AND same.id < d.id
+  ))
 GROUP BY d.id;
 
 CREATE VIEW v_contract_summary AS
@@ -112,8 +117,9 @@ SELECT
     MAX(f.bundle_status) AS bundle_status,
     MIN(CASE WHEN f.doc_type LIKE '%合同%' OR f.doc_type LIKE '%协议%' THEN NULLIF(f.biz_date, '') END) AS sign_date,
     ROUND(COALESCE(MAX(CASE WHEN f.doc_type LIKE '%合同%' OR f.doc_type LIKE '%协议%' THEN f.amount END), 0.0), 2) AS contract_amount,
-    ROUND(SUM(CASE WHEN f.doc_type IN ('结算单', '出货单', '入库单', '提货单') THEN f.amount ELSE 0.0 END), 2) AS settled_amount,
-    ROUND(SUM(CASE WHEN f.doc_type = '发票' THEN f.amount ELSE 0.0 END), 2) AS invoiced_amount,
+    ROUND(SUM(CASE WHEN COALESCE(NULLIF(f.bundle_role, ''), f.doc_type) IN ('出货单', '入库单', '提货单') THEN f.amount ELSE 0.0 END), 2) AS delivery_amount,
+    ROUND(SUM(CASE WHEN COALESCE(NULLIF(f.bundle_role, ''), f.doc_type) = '结算单' THEN f.amount ELSE 0.0 END), 2) AS settled_amount,
+    ROUND(SUM(CASE WHEN COALESCE(NULLIF(f.bundle_role, ''), f.doc_type) = '发票' THEN f.amount ELSE 0.0 END), 2) AS invoiced_amount,
     ROUND(SUM(CASE WHEN f.doc_type IN ('银行回单', '收付款凭证') THEN f.amount ELSE 0.0 END), 2) AS payment_amount,
     COUNT(*) AS doc_count
 FROM v_doc_facts f
@@ -128,10 +134,12 @@ SELECT
     c.role AS role,
     COALESCE(ct.contract_count, 0) AS contract_count,
     ROUND(COALESCE(ct.total_contract_amount, 0.0), 2) AS total_contract_amount,
+    ROUND(COALESCE(dl.total_delivery_amount, 0.0), 2) AS total_delivery_amount,
     ROUND(COALESCE(st.total_settled_amount, 0.0), 2) AS total_settled_amount,
     ROUND(COALESCE(iv.total_invoiced_amount, 0.0), 2) AS total_invoiced_amount,
     ROUND(COALESCE(py.total_received, 0.0), 2) AS total_received,
     ROUND(COALESCE(py.total_paid, 0.0), 2) AS total_paid,
+    ROUND(COALESCE(py.total_unknown_payment, 0.0), 2) AS total_unknown_payment,
     ROUND(COALESCE(py.total_payment_amount, 0.0), 2) AS total_payment_amount,
     COALESCE(dc.archived_doc_count, 0) AS archived_doc_count,
     COALESCE(dc.need_review_count, 0) AS need_review_count,
@@ -152,11 +160,20 @@ LEFT JOIN (
 ) ct ON c.normalized_name = ct.counterparty_norm
 LEFT JOIN (
     SELECT counterparty_norm,
+           SUM(amount) AS total_delivery_amount
+    FROM v_doc_facts
+    WHERE status = 'archived'
+      AND counterparty_norm <> ''
+      AND COALESCE(NULLIF(bundle_role, ''), doc_type) IN ('出货单', '入库单', '提货单')
+    GROUP BY counterparty_norm
+) dl ON c.normalized_name = dl.counterparty_norm
+LEFT JOIN (
+    SELECT counterparty_norm,
            SUM(amount) AS total_settled_amount
     FROM v_doc_facts
     WHERE status = 'archived'
       AND counterparty_norm <> ''
-      AND doc_type IN ('结算单', '出货单', '入库单', '提货单')
+      AND COALESCE(NULLIF(bundle_role, ''), doc_type) = '结算单'
     GROUP BY counterparty_norm
 ) st ON c.normalized_name = st.counterparty_norm
 LEFT JOIN (
@@ -165,13 +182,14 @@ LEFT JOIN (
     FROM v_doc_facts
     WHERE status = 'archived'
       AND counterparty_norm <> ''
-      AND doc_type = '发票'
+      AND COALESCE(NULLIF(bundle_role, ''), doc_type) = '发票'
     GROUP BY counterparty_norm
 ) iv ON c.normalized_name = iv.counterparty_norm
 LEFT JOIN (
     SELECT counterparty_norm,
            SUM(CASE WHEN direction = 'sale' THEN amount ELSE 0.0 END) AS total_received,
            SUM(CASE WHEN direction = 'purchase' THEN amount ELSE 0.0 END) AS total_paid,
+           SUM(CASE WHEN direction NOT IN ('sale', 'purchase') THEN amount ELSE 0.0 END) AS total_unknown_payment,
            SUM(amount) AS total_payment_amount
     FROM v_doc_facts
     WHERE status = 'archived'
@@ -204,6 +222,9 @@ LEFT JOIN (
 # create_all 只建新表、不会给已存在的表加列；用户库已在用，所以加列必须显式补。
 # 只加不删，逐列 try/except，失败也只记日志——绝不因为一次补列失败而让程序起不来。
 ADDED_COLUMNS: list[tuple[str, str, str]] = [
+    ("documents", "duplicate_primary_id", "INTEGER"),
+    ("documents", "duplicate_kind", "VARCHAR(16) NOT NULL DEFAULT ''"),
+    ("documents", "duplicate_previous_status", "VARCHAR(20) NOT NULL DEFAULT ''"),
     ("recon_runs", "source", "VARCHAR(12) NOT NULL DEFAULT 'ledger'"),
     ("recon_runs", "as_of", "VARCHAR(10) NOT NULL DEFAULT ''"),
     ("recycle_items", "prev_status", "VARCHAR(20) NOT NULL DEFAULT ''"),
@@ -219,6 +240,8 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("document_fields", "evidence", "TEXT NOT NULL DEFAULT '{}'"),
     # 解析/OCR 告警：老记录留空，重新识别后才有
     ("documents", "parse_warnings", "TEXT NOT NULL DEFAULT '[]'"),
+    # 业务包/合同账期（天）：空表示沿用台账或系统默认账期
+    ("bundles", "term_days", "INTEGER"),
 ]
 
 

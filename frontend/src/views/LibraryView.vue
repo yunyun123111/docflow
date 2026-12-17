@@ -7,6 +7,7 @@ import { fmtTime } from '../utils/format'
 import { opText } from '../utils/labels'
 import DocThumb from '../components/DocThumb.vue'
 import PreviewDialog from '../components/PreviewDialog.vue'
+import DuplicateManager from '../components/DuplicateManager.vue'
 import { useResponsive } from '../composables/useResponsive'
 
 const { isCompact } = useResponsive()
@@ -15,7 +16,7 @@ const total = ref(0)
 const recycledHidden = ref(0)
 const snippets = ref<Record<string, string>>({})
 const q = ref('')
-const filters = ref<any>({ status: [], document_type: '', file_type: '', dateRange: null })
+const filters = ref<any>({ status: [], document_type: '', file_type: '', dateRange: null, field_name: '', field_value: '' })
 const types = ref<string[]>([])
 const fileTypes = ['pdf', 'image', 'docx', 'doc', 'xlsx', 'xls', 'csv', 'txt']
 const cats = ref<any[]>([])
@@ -25,6 +26,7 @@ const size = ref(50)
 const loading = ref(false)
 const view = ref<'table' | 'cards'>(localStorage.getItem('docflow_lib_view') as any || 'table')
 const selected = ref<any[]>([])
+const duplicatesOpen = ref(false)
 
 const previewOpen = ref(false)
 const previewId = ref<number | null>(null)
@@ -32,6 +34,7 @@ const ids = computed(() => rows.value.map((r) => r.id))
 
 const drawer = ref(false)
 const detail = ref<any>(null)
+let savedFields = new Map<string, string>()
 
 const STATUS_LABEL: Record<string, [string, string]> = {
   pending: ['待整理', 'info'], processing: ['识别中', 'primary'], archived: ['已归档', 'success'],
@@ -40,7 +43,8 @@ const STATUS_LABEL: Record<string, [string, string]> = {
 }
 const activeFilterCount = computed(() =>
   [filters.value.status?.length ? 1 : 0, filters.value.document_type ? 1 : 0,
-   filters.value.file_type ? 1 : 0, filters.value.dateRange?.length === 2 ? 1 : 0]
+   filters.value.file_type ? 1 : 0, filters.value.dateRange?.length === 2 ? 1 : 0,
+   filters.value.field_name || filters.value.field_value ? 1 : 0]
     .reduce((a, b) => a + b, 0))
 
 const route = useRoute()
@@ -58,6 +62,8 @@ async function load() {
       params.date_from = filters.value.dateRange[0]
       params.date_to = filters.value.dateRange[1]
     }
+    if (filters.value.field_name) params.field_name = filters.value.field_name
+    if (filters.value.field_value) params.field_value = filters.value.field_value
     const r: any = await http.get('/documents', { params })
     rows.value = r.items
     total.value = r.total
@@ -79,6 +85,7 @@ function openPreview(row: any) {
 
 async function open(row: any) {
   detail.value = await http.get(`/documents/${row.id}`)
+  savedFields = new Map(detail.value.fields.map((f: any) => [f.name, f.value]))
   drawer.value = true
 }
 
@@ -116,6 +123,26 @@ function showRecycled() {
   reload()
 }
 
+async function exportTable(fmt: 'csv' | 'xlsx') {
+  const params: any = { fmt, q: q.value }
+  if (filters.value.status?.length) params.status = filters.value.status.join(',')
+  if (filters.value.document_type) params.document_type = filters.value.document_type
+  if (filters.value.file_type) params.file_type = filters.value.file_type
+  if (filters.value.dateRange?.length === 2) {
+    params.date_from = filters.value.dateRange[0]
+    params.date_to = filters.value.dateRange[1]
+  }
+  if (filters.value.field_name) params.field_name = filters.value.field_name
+  if (filters.value.field_value) params.field_value = filters.value.field_value
+  const blob: any = await http.get('/documents/export-table', { params, responseType: 'blob' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `文档字段明细.${fmt}`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
 async function batchExport() {
   const ids2 = selected.value.map((s) => s.id)
   const blob: any = await http.post('/documents/export-zip', { ids: ids2, zip_name: '导出文档' },
@@ -141,7 +168,9 @@ async function batchUndo(row?: any) {
 async function savePatch() {
   const d = detail.value
   const fields: Record<string, string> = {}
-  d.fields.forEach((f: any) => { fields[f.name] = f.value })
+  d.fields.forEach((f: any) => {
+    if (savedFields.get(f.name) !== f.value) fields[f.name] = f.value
+  })
   await http.patch(`/documents/${d.id}`, {
     document_type: d.document_type, title: d.title,
     suggested_category_id: d.suggested_category_id, fields,
@@ -196,6 +225,10 @@ onActivated(() => load())
           </el-select>
           <el-date-picker v-model="filters.dateRange" type="daterange" value-format="YYYY-MM-DD"
                           start-placeholder="开始" end-placeholder="结束" style="width: 230px" @change="reload" />
+          <el-select v-model="filters.field_name" placeholder="字段" clearable filterable allow-create style="width: 112px" @change="reload">
+            <el-option v-for="fn in ['船名', '货名', '数量', '单价', '金额', '合同编号', '对方单位']" :key="fn" :label="fn" :value="fn" />
+          </el-select>
+          <el-input v-model="filters.field_value" placeholder="字段值" clearable style="width: 118px" @keyup.enter="reload" @clear="reload" />
         </template>
         <el-popover v-else v-model:visible="filterOpen" placement="bottom-start" :width="300" trigger="click">
           <template #reference>
@@ -213,6 +246,10 @@ onActivated(() => load())
             </el-select>
             <el-date-picker v-model="filters.dateRange" type="daterange" value-format="YYYY-MM-DD"
                             start-placeholder="开始" end-placeholder="结束" @change="reload" />
+            <el-select v-model="filters.field_name" placeholder="按字段筛选" clearable filterable allow-create @change="reload">
+              <el-option v-for="fn in ['船名', '货名', '数量', '单价', '金额', '合同编号', '对方单位']" :key="fn" :label="fn" :value="fn" />
+            </el-select>
+            <el-input v-model="filters.field_value" placeholder="字段值包含…" clearable @keyup.enter="reload" @clear="reload" />
           </div>
         </el-popover>
 
@@ -221,9 +258,19 @@ onActivated(() => load())
           <el-radio-button value="table">表格</el-radio-button>
           <el-radio-button value="cards">卡片</el-radio-button>
         </el-radio-group>
+        <el-dropdown size="small" trigger="click">
+          <el-button size="small">导出明细</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item @click="exportTable('xlsx')">导出 Excel (.xlsx)</el-dropdown-item>
+              <el-dropdown-item @click="exportTable('csv')">导出 CSV (.csv)</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-button size="small" :disabled="!selected.length" @click="batchExport">打包下载</el-button>
         <el-button size="small" :disabled="!selected.length" @click="batchUndo()">批量撤销</el-button>
         <el-button size="small" @click="load">刷新</el-button>
+        <el-button size="small" @click="duplicatesOpen = true">重复件与版本</el-button>
       </div>
     </el-card>
 
@@ -241,7 +288,7 @@ onActivated(() => load())
     <el-card v-loading="loading">
       <el-table v-if="view === 'table'" :data="rows" size="small" @row-dblclick="open"
                 @selection-change="(v: any) => (selected = v)">
-        <el-table-column type="selection" width="40" />
+        <el-table-column type="selection" width="40" :selectable="(row: any) => !['recycled', 'processing'].includes(row.status)" />
         <el-table-column label="文件" min-width="300">
           <template #default="{ row }">
             <div class="fname-row" @click="openPreview(row)">
@@ -280,7 +327,7 @@ onActivated(() => load())
           <template #default="{ row }">
             <el-button size="small" text type="primary" @click="openPreview(row)">预览</el-button>
             <el-button size="small" text @click="open(row)">详情</el-button>
-            <el-dropdown size="small" trigger="click">
+            <el-dropdown v-if="!['recycled', 'processing'].includes(row.status)" size="small" trigger="click">
               <el-button size="small" text>更多</el-button>
               <template #dropdown>
                 <el-dropdown-menu>
@@ -310,7 +357,7 @@ onActivated(() => load())
           </div>
           <div class="doc-ops" @click.stop>
             <el-button size="small" text @click="open(row)">详情</el-button>
-            <el-button size="small" text type="danger" @click="del(row)">删除</el-button>
+            <el-button v-if="!['recycled', 'processing'].includes(row.status)" size="small" text type="danger" @click="del(row)">删除</el-button>
           </div>
         </div>
         <el-empty v-if="!rows.length && !loading" description="没有符合条件的文档" />
@@ -323,6 +370,10 @@ onActivated(() => load())
 
     <PreviewDialog v-model="previewOpen" v-model:doc-id="previewId" :ids="ids"
                    :title="rows.find((r) => r.id === previewId)?.current_filename || ''" />
+
+    <el-dialog v-model="duplicatesOpen" title="重复件与版本管理" width="96%" style="max-width: 1480px" destroy-on-close>
+      <DuplicateManager v-if="duplicatesOpen" @changed="load" />
+    </el-dialog>
 
     <el-drawer v-model="drawer" :title="detail?.current_filename" :size="isCompact() ? '100%' : '46%'">
       <template v-if="detail">
@@ -338,12 +389,24 @@ onActivated(() => load())
           <el-descriptions-item label="路径" :span="2"><span class="mono">{{ detail.path }}</span></el-descriptions-item>
         </el-descriptions>
         <h4>识别字段（可修正）</h4>
+        <el-alert v-if="(detail.field_issues || []).length" type="warning" :closable="false" style="margin-bottom: 8px"
+                  :title="detail.field_issues.map((i: any) => i.message).join('；')" />
+        <div v-if="detail.normalized_quantity" class="hint muted" style="margin-bottom: 6px">
+          数量换算基准：{{ detail.normalized_quantity.value }} {{ detail.normalized_quantity.unit }}
+        </div>
         <el-table :data="detail.fields" size="small">
           <el-table-column prop="name" label="字段" width="110" />
           <el-table-column label="值"><template #default="{ row }"><el-input v-model="row.value" size="small" /></template></el-table-column>
           <el-table-column prop="source" label="来源" width="70" class-name="col-md" label-class-name="col-md" />
         </el-table>
         <h4>正文片段</h4>
+        <template v-if="detail.related_documents?.length">
+          <h4>关联原件与版本</h4>
+          <div v-for="doc in detail.related_documents" :key="doc.id">
+            <el-button link type="primary" @click="openPreview(doc)">#{{ doc.id }} {{ doc.filename }}</el-button>
+            <span>{{ doc.primary_id ? '关联副本或版本' : '主件' }}</span>
+          </div>
+        </template>
         <el-input :model-value="detail.text_preview" type="textarea" :rows="6" readonly />
         <h4>操作历史</h4>
         <el-timeline>
@@ -352,7 +415,7 @@ onActivated(() => load())
           </el-timeline-item>
         </el-timeline>
         <div class="drawer-ops">
-          <el-button type="primary" @click="savePatch">保存修正</el-button>
+          <el-button v-if="!['recycled', 'processing'].includes(detail.status)" type="primary" @click="savePatch">保存修正</el-button>
           <el-button @click="openPreview(detail)">预览原件</el-button>
           <el-button v-if="desktop.available" @click="revealDetail">资源管理器</el-button>
         </div>

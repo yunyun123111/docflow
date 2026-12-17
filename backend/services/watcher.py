@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from backend.config import settings
+from backend.services import maintenance
 from backend.services.pipeline import _is_stable, _iter_candidates, pipeline
 from backend.utils.logger import get_logger
 
@@ -37,8 +38,9 @@ def _loop(interval: int, stop: threading.Event) -> None:
         try:
             found = 0
             if not pipeline.has_running():
-                with SessionLocal() as db:
+                with maintenance.access(), SessionLocal() as db:
                     files: list[Path] = []
+                    discovered = set()
                     for d in settings.watch_dirs:
                         if not d.is_dir():
                             continue
@@ -47,16 +49,17 @@ def _loop(interval: int, stop: threading.Event) -> None:
                                 continue
                             st = p.stat()
                             key = (str(p), st.st_size, int(st.st_mtime))
-                            if key in known:
+                            if key in known or key in discovered:
                                 continue
-                            known.add(key)
+                            discovered.add(key)
                             files.append(p)
-                    _prune_known(known)
                     files = pipeline._drop_known(db, files)
                     found = len(files)
                     if files:
                         pipeline.start_files_job(db, files, kind="watch",
                                                  source=";".join(str(d) for d in settings.watch_dirs))
+                    known.update(discovered)
+                    _prune_known(known)
                 _status.update(last_cycle=datetime.now().isoformat(timespec="seconds"),
                                last_found=found, error="")
         except Exception as e:  # noqa: BLE001

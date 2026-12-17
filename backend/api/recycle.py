@@ -50,7 +50,10 @@ def purge(item_id: int, confirm: bool = False, db: Session = Depends(get_db)):
     item = db.get(RecycleItem, item_id)
     if not item:
         raise HTTPException(404, "回收项不存在")
-    svc.purge(db, item)
+    try:
+        svc.purge(db, item)
+    except RecycleError as e:
+        raise HTTPException(409, str(e)) from e
     return {"ok": True}
 
 
@@ -59,10 +62,12 @@ def empty(confirm: bool = False, db: Session = Depends(get_db)):
     if not confirm:
         raise HTTPException(400, "清空回收站需要 confirm=true")
     n = 0
+    errors = []
     for item in db.query(RecycleItem).all():
         try:
             svc.purge(db, item)
             n += 1
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"id": item.id, "error": str(exc)})
             db.rollback()
-    return {"purged": n}
+    return {"purged": n, "errors": errors}

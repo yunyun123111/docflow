@@ -8,6 +8,7 @@ const routes: any[] = [
   { path: '/review', component: () => import('../views/ReviewView.vue'), meta: { title: '人工审核', sub: '机器没把握的都在这里，一次确认一个' } },
   { path: '/smart-search', component: () => import('../views/SmartSearchView.vue'), meta: { title: '智能查账', sub: '自然语言查账、算金额、找条款，每条结论直连原件' } },
   { path: '/reconciliation', component: () => import('../views/ReconciliationView.vue'), meta: { title: '台账对账', sub: '台账与档案双向核对，差异一眼看到' } },
+  { path: '/workspace', component: () => import('../views/WorkspaceView.vue'), meta: { title: '合同工作台', sub: '按合同跟踪约定量、履约、结算、开票、收付、账期及待办复核关闭' } },
   { path: '/bundles', component: () => import('../views/BundleView.vue'), meta: { title: '文档归集', sub: '一份业务的合同、发票、结算单、提货单，自动归成一个包' } },
   { path: '/rules', component: () => import('../views/RulesView.vue'), meta: { title: '规则中心', sub: '识别规则、重命名模板与学习建议' } },
   { path: '/memory', component: () => import('../views/MemoryView.vue'), meta: { title: '自动学习', sub: '你确认过的，它下次自己就会：格式样本与识别模板' } },

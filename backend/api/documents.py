@@ -1,31 +1,35 @@
 """文档 API：上传/列表(搜索+过滤)/详情/取文件/修正/重命名/删除/批量/导出。"""
 from __future__ import annotations
 
+import csv
+import io
 import re
 from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.database import get_db
 from backend.models import (
     Category, Document, DocumentField, DocumentText, OperationLog,
-    STATUS_ARCHIVED, STATUS_DUPLICATE, STATUS_NEED_REVIEW, STATUS_RECYCLED,
+    STATUS_PROCESSING, STATUS_RECYCLED,
 )
 from backend.schemas import (
     BatchDeleteRequest, BatchIds, DocumentPatchRequest, ExportZipRequest, RenameRequest,
 )
 from backend.services import search as search_service
-from backend.services.archive import sha256_file
+from backend.services.archive import operation_detail, sha256_file
 from backend.services.parser import MIME, get_file_type
 from backend.services.pipeline import pipeline
 from backend.services.recycle import doc_file_missing, to_recycle
 from backend.services.uploads import stage_uploads
 from backend.services.undo import undo_document
 from backend.utils.fs import fs_path, safe_filename, unique_filename
+from backend.utils.spreadsheet import append_text_safe, csv_safe_row
 from backend.utils.logger import get_logger
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
@@ -49,6 +53,8 @@ def _brief(d: Document) -> dict:
         "archived_at": d.archived_at.isoformat(timespec="seconds") if d.archived_at else None,
         "error": d.error[:200] if d.error else "",
         "parse_warnings": d.parse_warnings or [],
+        "duplicate_primary_id": d.duplicate_primary_id,
+        "duplicate_kind": d.duplicate_kind,
         "file_exists": not doc_file_missing(d),
     }
 
@@ -75,21 +81,24 @@ def _recycled_hidden(db: Session, common: list) -> int:
                                                     Document.status == STATUS_RECYCLED).scalar() or 0
 
 
-@router.get("")
-def list_documents(db: Session = Depends(get_db),
-                   status: str | None = None, document_type: str | None = None,
-                   category_id: int | None = None, file_type: str | None = None,
-                   q: str = "", date_from: str = "", date_to: str = "",
-                   limit: int = Query(100, le=500), offset: int = 0):
-    """文档库列表。已回收的记录默认不出现——回收站才是它们的家，恢复后自动回到这里；
-    需要按状态看它们在库里长什么样时，显式传 `status=recycled`。"""
+def _build_doc_query(
+    db: Session,
+    status: str | None = None,
+    document_type: str | None = None,
+    category_id: int | None = None,
+    file_type: str | None = None,
+    q: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    field_name: str | None = None,
+    field_value: str | None = None,
+):
+    from backend.services import field_defs
+
     common = []
-    snippets: dict[int, str] = {}
+    q = (q or "").strip()
     if q:
-        ids, snippets = search_service.search_ids(db, q)
-        if not ids:
-            return {"items": [], "total": 0, "snippets": {}, "recycled_hidden": 0}
-        common.append(Document.id.in_(ids))
+        common.append(search_service.document_filter(db, q))
     if document_type:
         common.append(Document.document_type == document_type)
     if file_type:
@@ -101,14 +110,50 @@ def list_documents(db: Session = Depends(get_db),
         common.append(Document.created_at >= f"{date_from} 00:00:00")
     if date_to:
         common.append(Document.created_at <= f"{date_to} 23:59:59")
+    fname = (field_name or "").strip()
+    fval = (field_value or "").strip()
+    if fname or fval:
+        conds = []
+        if fname:
+            amap = field_defs.alias_map(db, document_type or "")
+            canon = amap.get(fname, fname)
+            names = [k for k, v in amap.items() if v == canon]
+            if canon not in names:
+                names.append(canon)
+            if fname not in names:
+                names.append(fname)
+            conds.append(DocumentField.name.in_(names))
+        if fval:
+            conds.append(DocumentField.value.like(f"%{fval}%"))
+        else:
+            conds.append(DocumentField.value != "")
+        common.append(Document.id.in_(select(DocumentField.document_id).where(*conds)))
+
     wanted = [s for s in (status or "").split(",") if s]
     scoped = db.query(Document).filter(*common)
-    if wanted:
-        query = scoped.filter(Document.status.in_(wanted))
-    else:
-        query = scoped.filter(Document.status != STATUS_RECYCLED)
+    query = scoped.filter(Document.status.in_(wanted)) if wanted else scoped.filter(Document.status != STATUS_RECYCLED)
+    return query, common, wanted, q
+
+
+@router.get("")
+def list_documents(db: Session = Depends(get_db),
+                   status: str | None = None, document_type: str | None = None,
+                   category_id: int | None = None, file_type: str | None = None,
+                   q: str = "", date_from: str = "", date_to: str = "",
+                   field_name: str | None = None, field_value: str | None = None,
+                   limit: int = Query(100, le=500), offset: int = 0):
+    """文档库列表。已回收的记录默认不出现——回收站才是它们的家，恢复后自动回到这里；
+    需要按状态看它们在库里长什么样时，显式传 `status=recycled`。"""
+    snippets: dict[int, str] = {}
+    query, common, wanted, q_clean = _build_doc_query(
+        db, status=status, document_type=document_type, category_id=category_id,
+        file_type=file_type, q=q, date_from=date_from, date_to=date_to,
+        field_name=field_name, field_value=field_value,
+    )
     total = query.count()
     rows = query.order_by(Document.id.desc()).offset(offset).limit(limit).all()
+    if q_clean:
+        snippets = search_service.fts_search(db, q_clean, page_ids=[d.id for d in rows])
     return {"items": [_brief(d) for d in rows], "total": total, "snippets": snippets,
             "recycled_hidden": 0 if STATUS_RECYCLED in wanted else _recycled_hidden(db, common)}
 
@@ -138,14 +183,106 @@ def status_stats(db: Session = Depends(get_db)):
     return dict(rows)
 
 
+@router.get("/export-table")
+def export_table(
+    db: Session = Depends(get_db),
+    status: str | None = None,
+    document_type: str | None = None,
+    category_id: int | None = None,
+    file_type: str | None = None,
+    q: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    field_name: str | None = None,
+    field_value: str | None = None,
+    fmt: str = "csv",
+):
+    """按筛选条件导出文档及配置字段明细表（支持 csv / xlsx）。"""
+    from backend.services import field_defs, quantities
+
+    query, _, _, _ = _build_doc_query(
+        db, status=status, document_type=document_type, category_id=category_id,
+        file_type=file_type, q=q, date_from=date_from, date_to=date_to,
+        field_name=field_name, field_value=field_value,
+    )
+    rows = query.order_by(Document.id.desc()).limit(5000).all()
+    cats = {c.id: c.path for c in db.query(Category).all()}
+    defs = field_defs.effective_definitions(db, document_type or "")
+    field_cols: list[str] = [d["name"] for d in defs]
+    for d in rows:
+        for f in d.fields:
+            if f.name not in field_cols:
+                field_cols.append(f.name)
+
+    headers = ["ID", "文件名", "单据类型", "状态", "归档分类", *field_cols, "折算数量", "折算单位"]
+    table_rows: list[list[str]] = []
+    for d in rows:
+        fmap = {f.name: f.value for f in d.fields}
+        cat_id = d.archived_category_id or d.suggested_category_id
+        norm = None
+        if fmap.get("数量"):
+            norm = quantities.normalized(fmap["数量"], fmap.get("数量单位", ""))
+        table_rows.append([
+            str(d.id),
+            d.current_filename or d.original_filename,
+            d.document_type,
+            d.status,
+            cats.get(cat_id, "") if cat_id else "",
+            *[fmap.get(col, "") for col in field_cols],
+            quantities.format_number(norm[0]) if norm else "",
+            norm[1] if norm else "",
+        ])
+
+    if fmt == "xlsx":
+        from openpyxl import Workbook
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "文档字段明细"
+        append_text_safe(ws, headers)
+        for r in table_rows:
+            append_text_safe(ws, r)
+        buf = io.BytesIO()
+        wb.save(buf)
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": "attachment; filename=\"documents_fields.xlsx\""},
+        )
+
+    sbuf = io.StringIO()
+    writer = csv.writer(sbuf)
+    writer.writerow(headers)
+    writer.writerows(csv_safe_row(r) for r in table_rows)
+    return Response(
+        content=("\ufeff" + sbuf.getvalue()).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=\"documents_fields.csv\""},
+    )
+
+
 @router.get("/{doc_id}")
 def get_document(doc_id: int, db: Session = Depends(get_db)):
+    from backend.services import field_defs, quantities
+
     doc = db.get(Document, doc_id)
     if not doc:
         raise HTTPException(404, "文档不存在")
     out = _brief(doc)
     out["fields"] = [{"name": f.name, "value": f.value, "source": f.source,
                       "confidence": f.confidence, "evidence": f.evidence or {}} for f in doc.fields]
+    out["field_definitions"] = field_defs.effective_definitions(db, doc.document_type)
+    fmap = {f.name: (f.value, f.confidence) for f in doc.fields}
+    evmap = {f.name: (f.evidence or {}) for f in doc.fields}
+    out["field_issues"] = field_defs.validate_fields(
+        db, doc.document_type, fmap, target_status="archived", evidences=evmap,
+    )
+    qty_val = fmap.get("数量", ("", 0))[0]
+    qty_unit = fmap.get("数量单位", ("", 0))[0]
+    if qty_val:
+        norm = quantities.normalized(qty_val, qty_unit)
+        if norm is not None:
+            out["normalized_quantity"] = {"value": quantities.format_number(norm[0]), "unit": norm[1]}
     text_row = db.get(DocumentText, doc_id)
     body = text_row.text if text_row else ""
     out["text_preview"] = body[:4000]
@@ -153,7 +290,7 @@ def get_document(doc_id: int, db: Session = Depends(get_db)):
     out["confidence_detail"] = doc.confidence_detail
     out["path"] = doc.current_path or doc.original_path
     out["operations"] = [
-        {"id": r.id, "op": r.op, "detail": r.detail, "result": r.result,
+        {"id": r.id, "op": r.op, "detail": operation_detail(r), "result": r.result,
          "created_at": r.created_at.isoformat(timespec="seconds"), "undone": bool(r.undone_at)}
         for r in db.query(OperationLog).filter(OperationLog.document_id == doc_id)
         .order_by(OperationLog.id.desc()).limit(30).all()
@@ -162,14 +299,18 @@ def get_document(doc_id: int, db: Session = Depends(get_db)):
         cat = db.get(Category, doc.suggested_category_id)
         out["suggested_category_path"] = cat.path if cat else ""
     out["naming"] = _naming_info(db, doc)
+    from backend.services.duplicates import relations
+
+    out["related_documents"] = relations(db, doc)
     return out
 
 
 def _naming_info(db: Session, doc: Document) -> dict:
     """当前模板会取什么名字、每一段为什么是空的——让用户改名之前先看见结果。"""
-    from backend.services import naming as naming_service
+    from backend.services import field_defs, naming as naming_service
 
     fields_map = {f.name: (f.value, f.confidence) for f in doc.fields}
+    aliases = field_defs.alias_map(db, doc.document_type)
     cat_id = doc.archived_category_id or doc.suggested_category_id
     cat = db.get(Category, cat_id) if cat_id else None
     cat_path = cat.path if cat else ""
@@ -178,9 +319,9 @@ def _naming_info(db: Session, doc: Document) -> dict:
     choice = naming_service.resolve_choice(db, doc.document_type)
     return {"pattern": choice.pattern, "source": choice.source,
             "preview": naming_service.render_name(choice.pattern, fields_map, ext,
-                                                  doc.document_type, cat_path, original=original),
+                                                  doc.document_type, cat_path, original=original, aliases=aliases),
             "explain": naming_service.explain(choice.pattern, fields_map, doc.document_type,
-                                              cat_path, original=original)}
+                                              cat_path, original=original, aliases=aliases)}
 
 
 @router.get("/{doc_id}/preview")
@@ -209,28 +350,50 @@ def get_document_file(doc_id: int, db: Session = Depends(get_db), inline: bool =
                         media_type=_media_type(doc, p))
 
 
-@router.patch("/{doc_id}")
-def patch_document(doc_id: int, req: DocumentPatchRequest, db: Session = Depends(get_db)):
+def _editable(db: Session, doc_id: int) -> Document:
     doc = db.get(Document, doc_id)
     if not doc:
         raise HTTPException(404, "文档不存在")
-    from backend.models import STATUS_RECYCLED
-
     if doc.status == STATUS_RECYCLED:
         raise HTTPException(400, "文档在回收站中，请先恢复")
+    if doc.status == STATUS_PROCESSING:
+        raise HTTPException(409, "文档正在识别中")
+    return doc
+
+
+@router.patch("/{doc_id}")
+def patch_document(doc_id: int, req: DocumentPatchRequest, db: Session = Depends(get_db)):
+    doc = _editable(db, doc_id)
+    old_type = doc.document_type or ""
+    old_cat = doc.suggested_category_id
     if req.document_type is not None:
         doc.document_type = req.document_type
     if req.title is not None:
         doc.title = req.title[:500]
+    cat_changed = False
     if req.suggested_category_id is not None:
-        old_cat = doc.suggested_category_id
+        cat_changed = (old_cat != req.suggested_category_id)
         doc.suggested_category_id = req.suggested_category_id
         from backend.services.learning import record_correction
 
         record_correction(db, doc, old_cat, req.suggested_category_id)
+    if req.document_type is not None and req.document_type != old_type and not cat_changed:
+        from backend.models import LearnCorrection
+        from backend.services.learning import _keyword_hint
+
+        db.add(LearnCorrection(
+            document_id=doc.id, from_category_id=old_cat,
+            to_category_id=doc.suggested_category_id,
+            document_type=req.document_type,
+            keyword_hint=_keyword_hint(db, doc),
+        ))
+    fields_changed = False
     for name, value in (req.fields or {}).items():
         f = db.query(DocumentField).filter(DocumentField.document_id == doc_id,
                                            DocumentField.name == name).first()
+        if f and f.value == value[:500]:
+            continue
+        fields_changed = True
         if f:
             f.value = value[:500]
             f.source = "manual"
@@ -242,8 +405,8 @@ def patch_document(doc_id: int, req: DocumentPatchRequest, db: Session = Depends
     if req.filename:
         pipeline.rename(db, doc, req.filename)
     db.commit()
-    if req.fields or req.document_type is not None or req.suggested_category_id is not None:
-        if req.fields and not req.filename:
+    if fields_changed or req.document_type is not None or req.suggested_category_id is not None:
+        if fields_changed and not req.filename:
             # 改对了合同号/日期，归档名要跟着重算，否则文件名留着错的旧值
             pipeline.rerender_name(db, doc)
         try:
@@ -258,26 +421,19 @@ def patch_document(doc_id: int, req: DocumentPatchRequest, db: Session = Depends
 
 @router.post("/{doc_id}/rename")
 def rename_document(doc_id: int, req: RenameRequest, db: Session = Depends(get_db)):
-    doc = db.get(Document, doc_id)
-    if not doc:
-        raise HTTPException(404, "文档不存在")
+    doc = _editable(db, doc_id)
     new_name = pipeline.rename(db, doc, req.filename)
     return {"ok": True, "filename": new_name, "path": doc.current_path}
 
 
 @router.post("/{doc_id}/reprocess")
 def reprocess_document(doc_id: int, db: Session = Depends(get_db)):
-    doc = db.get(Document, doc_id)
-    if not doc:
-        raise HTTPException(404, "文档不存在")
+    doc = _editable(db, doc_id)
     p = Path(doc.current_path or doc.original_path)
     if not p.is_file():
         raise HTTPException(400, "磁盘文件不存在，无法重新识别")
-    doc.status = "pending"
-    doc.error = ""
-    db.commit()
-    # in_place：原地重跑这一条记录，别让它被自己的 sha256 判成重复
-    job = pipeline.start_files_job(db, [p], kind="reprocess", source=f"doc:{doc_id}", in_place=True)
+    job = pipeline.start_files_job(db, [p], kind="reprocess", source=f"doc:{doc_id}",
+                                   document_ids=[doc_id])
     return {"ok": True, "job_id": job.id}
 
 

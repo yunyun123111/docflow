@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 from datetime import datetime
@@ -129,6 +130,14 @@ def log_operation(db: Session, op: str, *, document_id: int | None = None,
                        new_path=new_path, detail=detail, result=result, error=error)
     db.add(row)
     return row
+
+
+def operation_detail(row: OperationLog) -> str:
+    if row.op == "duplicate_primary":
+        payload = json.loads(row.detail)
+        kind = "重复件" if payload["kind"] == "exact" else "版本"
+        return f"{kind}主件 #{row.document_id}，关联 {len(payload['after'])} 份文件，全部原件保留"
+    return row.detail
 
 
 def archive_document(db: Session, doc: Document, segments: list[str], new_name: str) -> Path:

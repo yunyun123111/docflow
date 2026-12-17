@@ -53,7 +53,7 @@ def clusters(db: Session = Depends(get_db)):
             "fingerprint": fp, "count": len(ds),
             "ids": [d.id for d in ds],
             "base_id": base.id,
-            "base_filename": safe_filename(Path(base.original_filename).stem, Path(base.current_path or base.original_path).suffix),
+            "base_filename": safe_filename(Path(base.original_filename).stem),
             "document_type": base.document_type,
             "min_confidence": min(d.confidence or 0 for d in ds),
             "fields": {f.name: f.value for f in base.fields},
@@ -96,6 +96,48 @@ def review_detail(doc_id: int, db: Session = Depends(get_db)):
     return get_document(doc_id, db)
 
 
+def _review_plan(db: Session, doc: Document, category_id: int | None, doc_type: str | None,
+                 base_name: str | None, rename_template_id: int | None):
+    """预览和确认共用同一组字段、分类及模板。预览不写入学习记录。"""
+    cat_id = category_id if category_id is not None else doc.suggested_category_id
+    cat = db.get(Category, cat_id) if cat_id else None
+    category_path = cat.path if cat else ""
+    dtype = doc_type or doc.document_type
+    fields = {f.name: (f.value, f.confidence) for f in doc.fields}
+    ext = Path(doc.current_path or doc.original_path).suffix
+    original = Path(doc.original_filename).stem
+    choice = None
+    if base_name:
+        pattern, source = "", "manual"
+    elif rename_template_id:
+        tpl = db.get(RenameTemplate, rename_template_id)
+        pattern, source = (tpl.pattern if tpl else settings.RENAME_TEMPLATE), "template"
+    else:
+        choice = naming.resolve_choice(db, dtype)
+        pattern, source = choice.pattern, choice.source
+    from backend.services import field_defs
+
+    aliases = field_defs.alias_map(db, dtype)
+    name = (safe_filename(base_name, ext) if base_name else
+            render_name(pattern, fields, ext, dtype, category_path, original=original, aliases=aliases))
+    return {
+        "preview": name, "pattern": pattern, "source": source, "category_path": category_path,
+        "segments": render_path(settings.ARCHIVE_TEMPLATE, fields, dtype, category_path, original=original, aliases=aliases),
+        "explain": naming.explain(pattern, fields, dtype, category_path, original=original, aliases=aliases),
+    }, choice
+
+
+@router.post("/{doc_id}/naming")
+def preview_naming(doc_id: int, req: ReviewApproveRequest, db: Session = Depends(get_db)):
+    doc = db.get(Document, doc_id)
+    if not doc:
+        raise HTTPException(404, "文档不存在")
+    plan, _ = _review_plan(db, doc, req.category_id, req.document_type, req.filename,
+                           req.rename_template_id)
+    plan["preview"] = pipeline.archive_target(doc, plan["segments"], plan["preview"]).name
+    return plan
+
+
 def _approve_one(db: Session, doc: Document, category_id: int | None, doc_type: str | None,
                  base_name: str | None, rename_template_id: int | None,
                  save_sample: bool) -> dict:
@@ -109,25 +151,16 @@ def _approve_one(db: Session, doc: Document, category_id: int | None, doc_type: 
         record_correction(db, doc, old_cat, category_id)
     if doc_type:
         doc.document_type = doc_type
-    cat = db.get(Category, doc.suggested_category_id) if doc.suggested_category_id else None
-    category_path = cat.path if cat else ""
-    fields_map = {f.name: (f.value, f.confidence) for f in doc.fields}
-    ext = Path(doc.current_path or doc.original_path).suffix
-    original = Path(doc.original_filename).stem
-    if base_name:
-        new_name = safe_filename(base_name, ext)
-    elif rename_template_id:
-        tpl = db.get(RenameTemplate, rename_template_id)
-        pattern = tpl.pattern if tpl else settings.RENAME_TEMPLATE
-        new_name = render_name(pattern, fields_map, ext, doc.document_type, category_path,
-                               original=original)
-    else:
-        choice = naming.resolve_choice(db, doc.document_type)
-        new_name = render_name(choice.pattern, fields_map, ext, doc.document_type, category_path,
-                               original=original)
+    plan, choice = _review_plan(db, doc, category_id, doc_type, base_name, rename_template_id)
+    new_name = plan["preview"]
+    category_path = plan["category_path"]
+    pipeline.apply_archive(db, doc, plan["segments"], new_name)
+    from backend.services.archive import log_operation
+
+    log_operation(db, "approve", document_id=doc.id, new_path=doc.current_path,
+                  detail=f"审核确认：{doc.document_type or '未分类'}")
+    if choice:
         naming.record_usage(db, choice)
-    segments = render_path(settings.ARCHIVE_TEMPLATE, fields_map, doc.document_type, category_path)
-    pipeline.apply_archive(db, doc, segments, new_name)
     learning: dict = {}
     if save_sample:
         _save_sample(db, doc)
@@ -188,7 +221,7 @@ def confirm_cluster(req: ClusterConfirmRequest, db: Session = Depends(get_db)):
     """指纹批次一键确认：base 文件名可带 {index} 占位批量编号。"""
     ids = req.ids or [r[0] for r in db.query(Document.id)
                       .filter(Document.fingerprint == req.fingerprint,
-                              Document.status == STATUS_NEED_REVIEW).all()]
+                              Document.status == STATUS_NEED_REVIEW).order_by(Document.id).all()]
     done, errors = [], []
     for n, doc_id in enumerate(ids, start=1):
         doc = db.get(Document, doc_id)
@@ -210,6 +243,8 @@ def skip(doc_id: int, db: Session = Depends(get_db)):
     doc = db.get(Document, doc_id)
     if not doc:
         raise HTTPException(404, "文档不存在")
+    if doc.status != STATUS_NEED_REVIEW:
+        raise HTTPException(409, "文档已不在待审核队列")
     doc.status = STATUS_PENDING
     db.commit()
     return {"ok": True}

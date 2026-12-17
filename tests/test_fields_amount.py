@@ -30,6 +30,19 @@ def test_total_derived_from_unit_times_quantity():
     assert _v(ex, F.FIELD_AMOUNT) == "7990500.00", ex.values
 
 
+def test_incompatible_quantity_unit_does_not_derive_total():
+    body = "销售合同\n数量：200立方米\n单价：500元/吨\n"
+    ex = F.extract("合同.txt", body)
+    assert F.FIELD_AMOUNT not in ex.values, ex.values
+
+
+def test_mass_quantity_converts_to_unit_price_basis():
+    assert F._derive_total(800, "数量：5000公斤", "吨") == ("4000.00", 0.7)
+    assert F._derive_total(500, "数量：200立方米", "吨") is None
+    # 普通吨仍可与干吨/湿吨单价按相同吨数核算。
+    assert F._derive_total(500, "数量：200吨", "湿吨") == ("100000.00", 0.7)
+
+
 def test_ambiguous_quantity_is_not_guessed():
     """数量不唯一就不硬算：凑出来的总额会让对账报出假的「金额不符」。"""
     ex = F.extract("合同.txt", "销售合同\n单价 799.05元/湿吨\n本批 10000吨，另批 500吨\n")

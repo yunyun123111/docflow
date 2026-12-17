@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  Collection, DataLine, Delete, Document, FolderOpened, Money,
+  Calendar, Collection, DataLine, Delete, Document, FolderOpened, Money,
   Search, Setting, Tickets, Tools, Box, InfoFilled, MagicStick,
 } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
@@ -19,6 +19,7 @@ const GROUPS = [
       { path: '/review', label: '人工审核', icon: Tickets, badge: 'review' },
       { path: '/smart-search', label: '智能查账', icon: Search },
       { path: '/reconciliation', label: '台账对账', icon: Money },
+      { path: '/workspace', label: '合同工作台', icon: Calendar },
     ],
   },
   {

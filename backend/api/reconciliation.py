@@ -202,3 +202,60 @@ def scheduler(enabled: bool, db: Session = Depends(get_db)):
 @router.get("/scheduler/status")
 def scheduler_status():
     return svc._status
+
+
+@router.get("/archive-ledger")
+def get_archive_ledger(db: Session = Depends(get_db)):
+    from backend.services import archive_ledger
+
+    return archive_ledger.generate(db)
+
+
+@router.get("/archive-ledger/export")
+def export_archive_ledger(fmt: str = "xlsx", db: Session = Depends(get_db)):
+    from backend.services import archive_ledger
+
+    data = archive_ledger.generate(db)
+    if fmt == "csv":
+        content = archive_ledger.export_csv(data)
+        media = "text/csv; charset=utf-8"
+        fname = "档案业务台账.csv"
+    else:
+        content = archive_ledger.export_xlsx(data)
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        fname = "档案业务台账.xlsx"
+    return Response(
+        content=content,
+        media_type=media,
+        headers={"Content-Disposition": archive_ledger.content_disposition(fname)},
+    )
+
+
+@router.post("/archive-ledger/save")
+def save_archive_ledger(name: str = "档案自动台账", db: Session = Depends(get_db)):
+    from backend.services import archive_ledger
+
+    data = archive_ledger.generate(db)
+    if not data["summaries"]:
+        raise HTTPException(400, "档案库中暂无已归档合同，无法生成台账")
+    content = archive_ledger.export_xlsx(data)
+    settings.ledger_root.mkdir(parents=True, exist_ok=True)
+    target = unique_filename(settings.ledger_root, safe_filename(name, ".xlsx"))
+    target.write_bytes(content)
+    sheet_map = {
+        "业务台账汇总": "contract",
+        "合同明细": "ignore",
+        "履约明细": "ignore",
+        "结算明细": "ignore",
+        "开票明细": "ignore",
+        "收付明细": "ignore",
+        "未知方向收付": "ignore",
+    }
+    parsed = svc.read_ledger_file(target, sheet_map=sheet_map)
+    ledger = svc.save_ledger(db, name, str(target), parsed, sheet_map=sheet_map)
+    return {
+        "id": ledger.id,
+        "name": ledger.name,
+        "rows": len(ledger.rows),
+        "totals": data["totals"],
+    }

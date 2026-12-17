@@ -115,6 +115,9 @@ class Document(Base):
     mime_type: Mapped[str] = mapped_column(String(100), default="")
     file_size: Mapped[int] = mapped_column(Integer, default=0)
     sha256: Mapped[str] = mapped_column(String(64), default="", index=True)
+    duplicate_primary_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    duplicate_kind: Mapped[str] = mapped_column(String(16), default="")
+    duplicate_previous_status: Mapped[str] = mapped_column(String(20), default="")
     fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
     document_type: Mapped[str] = mapped_column(String(200), default="", index=True)
     title: Mapped[str] = mapped_column(String(512), default="")
@@ -354,6 +357,7 @@ class Bundle(Base):
     direction: Mapped[str] = mapped_column(String(12), default="", index=True)  # sale|purchase|mixed
     amount: Mapped[float | None] = mapped_column(Float)
     sign_date: Mapped[str] = mapped_column(String(32), default="")
+    term_days: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(16), default="open", index=True)  # open|settled
     note: Mapped[str] = mapped_column(Text, default="")
     source: Mapped[str] = mapped_column(String(12), default="auto")              # auto|manual
@@ -407,4 +411,54 @@ class Company(Base):
     role: Mapped[str] = mapped_column(String(24), default="双边")          # 上游供应商 | 下游客户 | 双边
     source: Mapped[str] = mapped_column(String(16), default="auto")        # auto | manual
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class FieldDefinition(Base):
+    """按单据类型配置的业务字段定义：名称、别名、类型、单位、必填条件、提取方式与校验规则。"""
+    __tablename__ = "field_definitions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    document_type: Mapped[str] = mapped_column(String(200), default="", index=True)  # "" 表示通用默认
+    name: Mapped[str] = mapped_column(String(80))
+    aliases: Mapped[list | None] = mapped_column(JSON, default=list)
+    field_type: Mapped[str] = mapped_column(String(24), default="text")     # text|number|quantity|money|date|identifier
+    unit: Mapped[str] = mapped_column(String(40), default="")
+    required_when: Mapped[str] = mapped_column(String(24), default="none")  # none|always|on_archive|when_unit_price
+    extract_mode: Mapped[str] = mapped_column(String(24), default="builtin")  # builtin|label|regex|manual
+    extract_pattern: Mapped[str] = mapped_column(Text, default="")
+    validation_rule: Mapped[dict | None] = mapped_column(JSON, default=dict)
+    sort_order: Mapped[int] = mapped_column(Integer, default=100)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_builtin: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    __table_args__ = (UniqueConstraint("document_type", "name"),)
+
+
+class ConfigSnapshot(Base):
+    """规则与学习配置快照：支持评估对比、停用、撤回与恢复旧配置，不改写历史档案。"""
+    __tablename__ = "config_snapshots"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    label: Mapped[str] = mapped_column(String(200), default="")
+    reason: Mapped[str] = mapped_column(String(40), default="manual")
+    target_kind: Mapped[str] = mapped_column(String(40), default="all")
+    target_id: Mapped[int | None] = mapped_column(Integer)
+    payload: Mapped[dict | None] = mapped_column(JSON)
+    eval_summary: Mapped[dict | None] = mapped_column(JSON)
+    reverted_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class WorkspaceTodoState(Base):
+    """工作台待办复核与关闭状态：支持处理后复核关闭，撤销或条件回退时自动重开。"""
+    __tablename__ = "workspace_todo_states"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    todo_key: Mapped[str] = mapped_column(String(240), unique=True, index=True)
+    todo_kind: Mapped[str] = mapped_column(String(32), default="", index=True)  # review | missing | due | discrepancy
+    contract_key: Mapped[str] = mapped_column(String(120), default="", index=True)
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)  # open | closed
+    closed_mode: Mapped[str] = mapped_column(String(16), default="")            # recheck | manual
+    note: Mapped[str] = mapped_column(String(500), default="")
+    closed_by_docs: Mapped[list | None] = mapped_column(JSON, default=list)
+    fingerprint: Mapped[str] = mapped_column(String(240), default="")
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)

@@ -56,9 +56,53 @@ function diffLabel(d: any) {
   return TYPE_LABEL[d.type] || d.type
 }
 
+const viewTab = ref<'recon' | 'archive'>('recon')
+const archiveLedger = ref<any>(null)
+const archiveLoading = ref(false)
+const archiveSubTab = ref('summaries')
+const archiveSaving = ref(false)
+
+async function loadArchiveLedger() {
+  archiveLoading.value = true
+  try {
+    archiveLedger.value = await http.get('/reconciliation/archive-ledger')
+  } finally { archiveLoading.value = false }
+}
+
+async function exportArchiveLedger(fmt: 'xlsx' | 'csv') {
+  const blob: any = await http.get('/reconciliation/archive-ledger/export', {
+    params: { fmt }, responseType: 'blob',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `档案业务台账.${fmt}`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+async function saveArchiveAsLedger() {
+  archiveSaving.value = true
+  try {
+    const r: any = await http.post('/reconciliation/archive-ledger/save')
+    ElMessage.success(`已保存台账「${r.name}」（${r.rows} 条合同），可用于外部台账对账`)
+    await loadAll()
+  } finally { archiveSaving.value = false }
+}
+
+function openArchiveDoc(docId: number) {
+  previewId.value = docId
+  previewOpen.value = true
+}
+
+function onTabSwitch(name: any) {
+  if (name === 'archive' && !archiveLedger.value) loadArchiveLedger()
+}
+
 async function loadAll() {
   ledgers.value = await http.get('/reconciliation/ledgers')
   runs.value = await http.get('/reconciliation/runs')
+  if (viewTab.value === 'archive') await loadArchiveLedger()
 }
 
 async function uploadLedger(e: Event) {
@@ -231,7 +275,139 @@ onActivated(loadAll)
 
 <template>
   <div>
-    <el-row :gutter="12">
+    <el-tabs v-model="viewTab" style="margin-bottom: 10px" @tab-change="onTabSwitch">
+      <el-tab-pane label="外部台账与对账" name="recon" />
+      <el-tab-pane label="由档案生成业务台账" name="archive" />
+    </el-tabs>
+
+    <template v-if="viewTab === 'archive'">
+      <el-card v-loading="archiveLoading" class="page-card">
+        <template #header>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <span>由档案自动生成业务台账（去重与估算口径与业务包、对账一致）</span>
+            <div style="flex: 1" />
+            <el-button size="small" @click="loadArchiveLedger">重新汇总</el-button>
+            <el-button size="small" type="primary" plain :loading="archiveSaving" @click="saveArchiveAsLedger">存为对账台账</el-button>
+            <el-button size="small" @click="exportArchiveLedger('csv')">导出 CSV</el-button>
+            <el-button size="small" type="primary" @click="exportArchiveLedger('xlsx')">导出 Excel 模板</el-button>
+          </div>
+        </template>
+        <template v-if="archiveLedger">
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px">
+            <el-tag>合同 {{ archiveLedger.totals.contract_count }} 份</el-tag>
+            <el-tag type="info">合同总额 {{ money(archiveLedger.totals.contract_amount) }}</el-tag>
+            <el-tag type="info">履约总额 {{ money(archiveLedger.totals.delivery_amount) }}</el-tag>
+            <el-tag type="success">结算总额 {{ money(archiveLedger.totals.settled_amount) }}</el-tag>
+            <el-tag type="success">已开票 {{ money(archiveLedger.totals.invoiced_amount) }}</el-tag>
+            <el-tag type="primary">已收 {{ money(archiveLedger.totals.received_amount) }}</el-tag>
+            <el-tag type="primary">已付 {{ money(archiveLedger.totals.paid_amount) }}</el-tag>
+            <el-tag v-if="archiveLedger.totals.unknown_direction_payment" type="warning">
+              未知方向收付（单列） {{ money(archiveLedger.totals.unknown_direction_payment) }}
+            </el-tag>
+            <el-tag v-if="archiveLedger.totals.estimated_contract_count" type="warning">
+              含估算依据 {{ archiveLedger.totals.estimated_contract_count }} 笔
+            </el-tag>
+          </div>
+
+          <el-tabs v-model="archiveSubTab">
+            <el-tab-pane :label="`业务汇总 (${archiveLedger.summaries.length})`" name="summaries">
+              <el-table :data="archiveLedger.summaries" size="small" max-height="520">
+                <el-table-column prop="contract_no" label="合同编号" width="150" />
+                <el-table-column prop="counterparty" label="对方单位" min-width="150" show-overflow-tooltip />
+                <el-table-column label="方向" width="66">
+                  <template #default="{ row }">{{ row.direction === 'sale' ? '销售' : row.direction === 'purchase' ? '采购' : '未知' }}</template>
+                </el-table-column>
+                <el-table-column label="合同金额" width="110"><template #default="{ row }">{{ money(row.contract_amount) }}</template></el-table-column>
+                <el-table-column label="履约金额" width="110"><template #default="{ row }">{{ money(row.delivery_amount) }}</template></el-table-column>
+                <el-table-column label="结算金额" width="110"><template #default="{ row }">{{ money(row.settled_amount) }}</template></el-table-column>
+                <el-table-column label="开票金额" width="110"><template #default="{ row }">{{ money(row.invoiced_amount) }}</template></el-table-column>
+                <el-table-column label="应收/付依据" min-width="170">
+                  <template #default="{ row }">
+                    <span>{{ money(row.due_amount) }}</span>
+                    <el-tag size="small" :type="row.is_estimated ? 'warning' : 'success'" style="margin-left: 6px">
+                      {{ row.due_basis_label }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column label="已收/已付/未知" min-width="150">
+                  <template #default="{ row }">
+                    <div>{{ row.direction === 'purchase' ? `付 ${money(row.paid_amount)}` : `收 ${money(row.received_amount)}` }}</div>
+                    <div v-if="row.unknown_payment_amount" style="color: var(--el-color-warning); font-size: 11px">
+                      未知方向 {{ money(row.unknown_payment_amount) }}
+                    </div>
+                  </template>
+                </el-table-column>
+                <el-table-column label="差异与原件" min-width="210">
+                  <template #default="{ row }">
+                    <div v-for="(d, idx) in row.discrepancies" :key="idx" style="font-size: 11.5px; color: var(--el-color-warning)">
+                      • {{ d.label }}（字段：{{ d.field }}）
+                    </div>
+                    <div style="display: flex; gap: 4px; flex-wrap: wrap; margin-top: 2px">
+                      <el-button v-for="id in row.doc_ids.slice(0, 4)" :key="id" size="small" link type="primary" @click="openArchiveDoc(id)">
+                        原件#{{ id }}
+                      </el-button>
+                    </div>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </el-tab-pane>
+
+            <el-tab-pane v-for="[key, title] in [['contracts', '合同明细'], ['deliveries', '履约明细'], ['settlements', '结算明细'], ['invoices', '开票明细']]"
+                         :key="key" :label="`${title} (${archiveLedger[key].length})`" :name="key">
+              <el-table :data="archiveLedger[key]" size="small" max-height="520">
+                <el-table-column prop="contract_no" label="合同编号" width="140" />
+                <el-table-column prop="role" label="单据角色" width="90" />
+                <el-table-column prop="filename" label="文件名" min-width="180" show-overflow-tooltip />
+                <el-table-column prop="doc_date" label="日期" width="100" />
+                <el-table-column prop="counterparty" label="对方单位" min-width="140" show-overflow-tooltip />
+                <el-table-column prop="goods" label="货名" width="90" />
+                <el-table-column label="数量" width="100">
+                  <template #default="{ row }">{{ row.quantity ? `${row.quantity}${row.quantity_unit}` : '—' }}</template>
+                </el-table-column>
+                <el-table-column label="金额" width="110"><template #default="{ row }">{{ money(row.amount) }}</template></el-table-column>
+                <el-table-column label="原件" width="80">
+                  <template #default="{ row }"><el-button size="small" link type="primary" @click="openArchiveDoc(row.document_id)">看原件</el-button></template>
+                </el-table-column>
+              </el-table>
+            </el-tab-pane>
+
+            <el-tab-pane :label="`收付明细 (${archiveLedger.payments.length})`" name="payments">
+              <el-table :data="archiveLedger.payments" size="small" max-height="520">
+                <el-table-column prop="contract_no" label="合同编号" width="140" />
+                <el-table-column prop="filename" label="文件名" min-width="180" show-overflow-tooltip />
+                <el-table-column label="方向" width="100">
+                  <template #default="{ row }">
+                    <el-tag size="small" :type="row.direction ? (row.is_refund ? 'danger' : 'success') : 'warning'">
+                      {{ row.payment_kind }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="doc_date" label="日期" width="100" />
+                <el-table-column prop="counterparty" label="对方单位" min-width="140" show-overflow-tooltip />
+                <el-table-column label="净额" width="110"><template #default="{ row }">{{ money(row.signed_amount) }}</template></el-table-column>
+                <el-table-column label="原件" width="80">
+                  <template #default="{ row }"><el-button size="small" link type="primary" @click="openArchiveDoc(row.document_id)">看原件</el-button></template>
+                </el-table-column>
+              </el-table>
+            </el-tab-pane>
+
+            <el-tab-pane :label="`未知方向收付 (${archiveLedger.unknown_payments.length})`" name="unknown_payments">
+              <el-table :data="archiveLedger.unknown_payments" size="small" max-height="520">
+                <el-table-column prop="filename" label="文件名" min-width="200" show-overflow-tooltip />
+                <el-table-column prop="doc_date" label="日期" width="110" />
+                <el-table-column prop="counterparty" label="对方单位" min-width="150" />
+                <el-table-column label="金额" width="120"><template #default="{ row }">{{ money(row.signed_amount) }}</template></el-table-column>
+                <el-table-column label="原件" width="80">
+                  <template #default="{ row }"><el-button size="small" link type="primary" @click="openArchiveDoc(row.document_id)">看原件</el-button></template>
+                </el-table-column>
+              </el-table>
+            </el-tab-pane>
+          </el-tabs>
+        </template>
+      </el-card>
+    </template>
+
+    <el-row v-else :gutter="12">
       <el-col :span="7">
         <el-card class="page-card" header="业务台账">
           <el-button @click="ledgerUpload?.click()">上传台账 Excel</el-button>

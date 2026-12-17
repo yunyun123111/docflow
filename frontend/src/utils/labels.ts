@@ -5,6 +5,7 @@ export const OP_CN: Record<string, string> = {
   approve: '审核确认', review: '人工审核', fix: '修正', patch: '修正',
   bundle_create: '新建业务包', bundle_delete: '解散业务包', bundle_merge: '合并业务包',
   bundle_rebuild: '重建归集', bundle_requirements: '调整必备单据清单',
+  duplicate_primary: '选择主件并保留副本', duplicate_restore: '撤回重复件或版本处理',
 }
 
 export function opText(op?: string | null): string {

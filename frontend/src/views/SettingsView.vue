@@ -15,10 +15,13 @@ const s = ref<any>(null)
 const tab = ref('dirs')
 const saving = ref(false)
 const aiTesting = ref(false)
+const emailConnTesting = ref(false)
 const emailTesting = ref(false)
 const newPwd = ref('')
 const watchDirsText = ref('')
 const backups = ref<any[]>([])
+const inventory = ref<any>(null)
+const backupBusy = ref(false)
 const components = ref<any>(null)
 const info = ref<any>(null)
 const {
@@ -37,6 +40,7 @@ async function load() {
   s.value.recon_payment_pct = Math.round(Number(s.value.recon_payment_tolerance_pct || 0) * 1000) / 10
   watchDirsText.value = (s.value.watch.dirs || []).join('\n')
   backups.value = await http.get('/backup/list')
+  inventory.value = await http.get('/backup/inventory')
   components.value = await http.get('/system/components')
   info.value = await http.get('/system/info')
   await loadUpdateStatus()
@@ -112,18 +116,47 @@ async function testAi() {
   } finally { aiTesting.value = false }
 }
 
+async function testEmailConn() {
+  emailConnTesting.value = true
+  try {
+    const r: any = await http.post('/settings/test/email-connection')
+    r.ok ? ElMessage.success(r.detail || '连接成功') : ElMessage.warning(r.detail || '未配置')
+  } finally { emailConnTesting.value = false }
+}
+
 async function testEmail() {
   emailTesting.value = true
   try {
     const r: any = await http.post('/settings/test/email')
-    r.ok ? ElMessage.success(`本轮新附件 ${r.new_attachments} 个`) : ElMessage.warning(r.detail || '未配置')
+    r.ok ? ElMessage.success(r.new_attachments ? `已收取 ${r.new_attachments} 个新附件` : '连接正常，暂无新邮件附件') : ElMessage.warning(r.detail || '未配置')
   } finally { emailTesting.value = false }
 }
 
-async function createBackup() {
-  const r: any = await http.post('/backup/create', { include_documents: false })
-  ElMessage.success(`已生成 ${r.filename}`)
-  backups.value = await http.get('/backup/list')
+async function refreshInventory() {
+  inventory.value = await http.get('/backup/inventory')
+}
+
+function fmtBytes(bytes: number): string {
+  const n = Number(bytes || 0)
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(2)} MB`
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+async function createBackup(includeDocuments = false) {
+  backupBusy.value = true
+  try {
+    const r: any = await http.post('/backup/create', { include_documents: includeDocuments })
+    const msg = includeDocuments
+      ? `已生成完整备份 ${r.filename}（归档 ${r.documents ?? 0}、待整理 ${r.inbox ?? 0}、回收站 ${r.recycle ?? 0}、台账 ${r.ledgers ?? 0}、样例 ${r.samples ?? 0}）`
+      : `已生成数据库快照 ${r.filename}`
+    ElMessage.success(msg)
+    backups.value = await http.get('/backup/list')
+    await refreshInventory()
+  } finally {
+    backupBusy.value = false
+  }
 }
 
 async function downloadBackup(b: any) {
@@ -144,16 +177,58 @@ async function removeBackup(b: any) {
 }
 
 const restoreFileInput = ref<HTMLInputElement>()
+const restoreOpen = ref(false)
+const restoreInspecting = ref(false)
+const restoreSubmitting = ref(false)
+const restoreReport = ref<any>(null)
+const restoreSource = ref<{ type: 'existing'; filename: string } | { type: 'upload'; file: File } | null>(null)
+const restoreIncludeDocs = ref(true)
+const restoreConflictMode = ref<'overwrite' | 'skip'>('overwrite')
+const restoreRoots = ref<Record<string, string>>({
+  documents: '', inbox: '', recycle: '', ledgers: '', samples: '',
+})
+const AREA_LABELS: Record<string, string> = {
+  documents: '归档区', inbox: '待整理区', recycle: '回收站', ledgers: '台账', samples: '样例',
+}
+
+async function runInspect() {
+  if (!restoreSource.value) return
+  restoreInspecting.value = true
+  try {
+    const targets: Record<string, string> = {}
+    for (const [k, v] of Object.entries(restoreRoots.value)) {
+      if (v && v.trim()) targets[k] = v.trim()
+    }
+    let rep: any
+    if (restoreSource.value.type === 'existing') {
+      rep = await http.post(`/backup/inspect/${encodeURIComponent(restoreSource.value.filename)}`, {
+        include_documents: restoreIncludeDocs.value,
+        target_roots: Object.keys(targets).length ? targets : null,
+      })
+    } else {
+      const fd = new FormData()
+      fd.append('file', restoreSource.value.file)
+      fd.append('include_documents', String(restoreIncludeDocs.value))
+      if (Object.keys(targets).length) fd.append('target_roots', JSON.stringify(targets))
+      rep = await http.post('/backup/inspect', fd)
+    }
+    restoreReport.value = rep
+    if (rep.target_roots) {
+      restoreRoots.value = { ...restoreRoots.value, ...rep.target_roots }
+    }
+  } finally {
+    restoreInspecting.value = false
+  }
+}
 
 async function restore(b: any) {
-  await ElMessageBox.confirm(
-    `用「${b.filename}」恢复数据库？当前数据库会先自动备份一次，文件不会被覆盖。`,
-    '恢复备份', { type: 'warning' },
-  )
-  const r: any = await http.post(`/backup/restore/${encodeURIComponent(b.filename)}`)
-  const extra = r.pre_backup ? `（已自动备份为 ${r.pre_backup}）` : ''
-  ElMessage.success(`已恢复${extra}`)
-  await load()
+  restoreSource.value = { type: 'existing', filename: b.filename }
+  restoreIncludeDocs.value = !!b.include_documents
+  restoreConflictMode.value = 'overwrite'
+  restoreRoots.value = { documents: '', inbox: '', recycle: '', ledgers: '', samples: '' }
+  restoreReport.value = null
+  restoreOpen.value = true
+  await runInspect()
 }
 
 function triggerRestoreUpload() {
@@ -165,16 +240,53 @@ async function onRestoreUpload(e: Event) {
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
-  await ElMessageBox.confirm(
-    `确定用本地备份包「${file.name}」恢复？当前数据库会先自动备份一次。`,
-    '上传恢复备份', { type: 'warning' },
-  )
-  const fd = new FormData()
-  fd.append('file', file)
-  const r: any = await http.post('/backup/restore', fd)
-  const extra = r.pre_backup ? `，已自动备份为 ${r.pre_backup}` : ''
-  ElMessage.success(`已恢复（文档 ${r.restored_documents ?? 0} 份${extra}）`)
-  await load()
+  restoreSource.value = { type: 'upload', file }
+  restoreIncludeDocs.value = true
+  restoreConflictMode.value = 'overwrite'
+  restoreRoots.value = { documents: '', inbox: '', recycle: '', ledgers: '', samples: '' }
+  restoreReport.value = null
+  restoreOpen.value = true
+  await runInspect()
+}
+
+async function pickRestoreRoot(area: string) {
+  const picked = await desktop.pickDirectory(`选择${AREA_LABELS[area] || area}目录`, restoreRoots.value[area] || '')
+  if (picked) {
+    restoreRoots.value[area] = picked
+    await runInspect()
+  }
+}
+
+async function confirmRestore() {
+  if (!restoreSource.value || !restoreReport.value?.space_ok) return
+  restoreSubmitting.value = true
+  try {
+    const targets: Record<string, string> = {}
+    for (const [k, v] of Object.entries(restoreRoots.value)) {
+      if (v && v.trim()) targets[k] = v.trim()
+    }
+    let r: any
+    if (restoreSource.value.type === 'existing') {
+      r = await http.post(`/backup/restore/${encodeURIComponent(restoreSource.value.filename)}`, {
+        include_documents: restoreIncludeDocs.value,
+        target_roots: Object.keys(targets).length ? targets : null,
+        conflict_mode: restoreConflictMode.value,
+      })
+    } else {
+      const fd = new FormData()
+      fd.append('file', restoreSource.value.file)
+      fd.append('include_documents', String(restoreIncludeDocs.value))
+      fd.append('conflict_mode', restoreConflictMode.value)
+      if (Object.keys(targets).length) fd.append('target_roots', JSON.stringify(targets))
+      r = await http.post('/backup/restore', fd)
+    }
+    restoreOpen.value = false
+    const extra = r.pre_backup ? `（已先自动备份为 ${r.pre_backup}）` : ''
+    ElMessage.success(`恢复完成：归档 ${r.restored_documents ?? 0} 份${extra}`)
+    await load()
+  } finally {
+    restoreSubmitting.value = false
+  }
 }
 
 onMounted(load)
@@ -280,7 +392,8 @@ onActivated(load)
           <el-card class="sub" shadow="never">
             <template #header>
               邮箱接收 <el-switch v-model="s.email.enabled" style="margin-left: 8px" />
-              <el-button size="small" style="margin-left: 8px" :loading="emailTesting" @click="testEmail">立即收取</el-button>
+              <el-button size="small" style="margin-left: 8px" :loading="emailConnTesting" @click="testEmailConn">测试连接</el-button>
+              <el-button size="small" style="margin-left: 6px" :loading="emailTesting" @click="testEmail">立即收取</el-button>
             </template>
             <div class="split split-2">
               <el-input v-model="s.email.host" placeholder="imap.example.com" />
@@ -396,23 +509,67 @@ onActivated(load)
       </el-tab-pane>
 
       <el-tab-pane label="备份与维护" name="backup">
+        <div v-if="inventory" class="inv-box">
+          <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+            <span class="hint">
+              当前数据盘点：受管文件 <b>{{ inventory.total_files }}</b> 个（{{ fmtBytes(inventory.total_bytes) }}）·
+              数据库 {{ fmtBytes(inventory.database?.size) }}（文档 {{ inventory.database?.doc_count ?? 0 }} 条，业务包 {{ inventory.database?.bundle_count ?? 0 }} 个）
+            </span>
+            <el-button size="small" @click="refreshInventory">刷新盘点</el-button>
+          </div>
+          <el-table :data="inventory.areas" size="small" style="margin-bottom: 10px">
+            <el-table-column prop="label" label="区域" width="90" />
+            <el-table-column prop="file_count" label="文件数" width="80" />
+            <el-table-column label="容量" width="110">
+              <template #default="{ row }">{{ fmtBytes(row.total_bytes) }}</template>
+            </el-table-column>
+            <el-table-column label="目录路径" min-width="220">
+              <template #default="{ row }"><span class="mono muted">{{ row.root }}</span></template>
+            </el-table-column>
+          </el-table>
+          <el-alert v-if="inventory.external_docs?.length" type="warning" :closable="false" style="margin-bottom: 8px"
+                    :title="`有 ${inventory.external_docs.length} 份外部目录原件不在受管目录内，不会打入完整备份包`">
+            <div class="hint">{{ inventory.external_note }}</div>
+            <div v-for="d in inventory.external_docs.slice(0, 5)" :key="d.id" class="mono hint">
+              #{{ d.id }} {{ d.filename }} → {{ d.path }}
+            </div>
+          </el-alert>
+          <el-alert v-if="inventory.missing_docs?.length || inventory.missing_recycle?.length" type="warning" :closable="false" style="margin-bottom: 8px"
+                    :title="`发现 ${(inventory.missing_docs?.length || 0) + (inventory.missing_recycle?.length || 0)} 条磁盘缺失记录，打包将自动跳过这些缺失文件`" />
+        </div>
         <div class="row" style="margin-bottom: 10px">
-          <el-button type="primary" plain @click="createBackup">立即备份数据库</el-button>
+          <el-button plain :loading="backupBusy" @click="createBackup(false)">仅备份数据库</el-button>
+          <el-button type="primary" :loading="backupBusy" @click="createBackup(true)">完整备份（含全部原件）</el-button>
           <el-button plain @click="triggerRestoreUpload">上传备份包恢复</el-button>
           <input ref="restoreFileInput" type="file" accept=".zip" hidden @change="onRestoreUpload" />
           <span class="muted hint">
-            自动备份：{{ s.auto_backup.enabled ? `开启（保留 ${s.auto_backup.keep} 份）` : '关闭' }}
+            每日自动备份仅保存数据库快照：{{ s.auto_backup.enabled ? `开启（保留 ${s.auto_backup.keep} 份）` : '关闭' }}
           </span>
         </div>
         <el-table :data="backups" size="small" max-height="320">
-          <el-table-column prop="filename" label="备份文件" min-width="220" />
-          <el-table-column label="时间" width="170" class-name="col-lg" label-class-name="col-lg">
+          <el-table-column prop="filename" label="备份文件" min-width="200" />
+          <el-table-column label="类型" width="110">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.include_documents ? 'success' : 'info'">
+                {{ row.include_documents ? '完整备份' : '数据库快照' }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="包内文件" min-width="150" class-name="col-lg" label-class-name="col-lg">
+            <template #default="{ row }">
+              <span v-if="row.include_documents && row.counts" class="hint muted">
+                归档 {{ row.counts.documents || 0 }} / 待整 {{ row.counts.inbox || 0 }} / 回收 {{ row.counts.recycle || 0 }}
+              </span>
+              <span v-else class="hint muted">仅数据库与配置</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="时间" width="150" class-name="col-lg" label-class-name="col-lg">
             <template #default="{ row }"><span class="mono muted">{{ fmtTime(row.created_at) }}</span></template>
           </el-table-column>
-          <el-table-column label="大小" width="110" class-name="col-md" label-class-name="col-md">
-            <template #default="{ row }">{{ (row.size / 1024 / 1024).toFixed(2) }} MB</template>
+          <el-table-column label="大小" width="100" class-name="col-md" label-class-name="col-md">
+            <template #default="{ row }">{{ fmtBytes(row.size) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="200" fixed="right">
+          <el-table-column label="操作" width="180" fixed="right">
             <template #default="{ row }">
               <el-button size="small" text @click="restore(row)">恢复</el-button>
               <el-button size="small" text @click="downloadBackup(row)">下载</el-button>
@@ -420,6 +577,78 @@ onActivated(load)
             </template>
           </el-table-column>
         </el-table>
+
+        <el-dialog v-model="restoreOpen" title="恢复前核对与目标目录" width="680px">
+          <div v-loading="restoreInspecting">
+            <template v-if="restoreReport">
+              <el-descriptions :column="2" border size="small" style="margin-bottom: 10px">
+                <el-descriptions-item label="备份包">{{ restoreReport.filename }}</el-descriptions-item>
+                <el-descriptions-item label="打包时间">{{ fmtTime(restoreReport.created_at) }}</el-descriptions-item>
+                <el-descriptions-item label="来源版本">{{ restoreReport.app_version || '旧版' }}</el-descriptions-item>
+                <el-descriptions-item label="校验结果">
+                  <el-tag size="small" type="success">数据库 {{ restoreReport.db_integrity }}</el-tag>
+                  <el-tag v-if="restoreReport.manifest_verified" size="small" type="success" style="margin-left: 6px">SHA256 通过</el-tag>
+                </el-descriptions-item>
+                <el-descriptions-item label="需要空间">{{ fmtBytes(restoreReport.required_bytes) }}</el-descriptions-item>
+                <el-descriptions-item label="目标盘可用">
+                  <span :style="{ color: restoreReport.space_ok ? '' : 'var(--el-color-danger)' }">
+                    {{ fmtBytes(restoreReport.free_bytes) }}
+                  </span>
+                </el-descriptions-item>
+              </el-descriptions>
+
+              <el-alert v-if="restoreReport.version_warning" type="warning" :closable="false" style="margin-bottom: 8px"
+                        :title="restoreReport.version_warning" />
+              <el-alert v-if="!restoreReport.space_ok" type="error" :closable="false" style="margin-bottom: 8px"
+                        title="目标磁盘可用空间不足，无法恢复，请更换空间充足的目标目录或清理磁盘" />
+              <el-alert v-if="restoreReport.external_docs?.length" type="warning" :closable="false" style="margin-bottom: 8px"
+                        :title="`原备份含 ${restoreReport.external_docs.length} 份未打包的外部目录原件，换机后需手工复制原目录`" />
+
+              <div v-if="restoreReport.include_documents" style="margin-bottom: 10px">
+                <div class="row" style="margin-bottom: 8px">
+                  <el-checkbox v-model="restoreIncludeDocs" @change="runInspect">同时恢复包内全部文件（含目录路径重定位）</el-checkbox>
+                </div>
+                <div v-if="restoreIncludeDocs">
+                  <div class="row" style="justify-content: space-between; margin-bottom: 6px">
+                    <span class="hint"><b>目标目录（换机可重选）</b></span>
+                    <el-button size="small" @click="runInspect">重新核对</el-button>
+                  </div>
+                  <div v-for="(label, key) in AREA_LABELS" :key="key" class="row" style="margin-bottom: 6px">
+                    <span class="muted" style="width: 68px">{{ label }}</span>
+                    <el-input v-model="restoreRoots[key]" size="small" style="flex: 1" />
+                    <el-button v-if="desktop.available" size="small" @click="pickRestoreRoot(key)">选择…</el-button>
+                  </div>
+                  <div class="row" style="margin-top: 8px">
+                    <span class="hint">同路径冲突（{{ restoreReport.conflict_count }} 个，内容不同 {{ restoreReport.diff_conflict_count }} 个）：</span>
+                    <el-radio-group v-model="restoreConflictMode" size="small">
+                      <el-radio-button value="overwrite">覆盖目标文件</el-radio-button>
+                      <el-radio-button value="skip">跳过已存在文件</el-radio-button>
+                    </el-radio-group>
+                  </div>
+                  <el-table v-if="restoreReport.conflicts?.length" :data="restoreReport.conflicts.slice(0, 50)"
+                            size="small" max-height="140" style="margin-top: 6px">
+                    <el-table-column prop="area" label="区域" width="85" />
+                    <el-table-column prop="rel" label="相对路径" min-width="200" />
+                    <el-table-column label="状态" width="90">
+                      <template #default="{ row }">
+                        <el-tag size="small" :type="row.same_content ? 'info' : 'warning'">
+                          {{ row.same_content ? '内容相同' : '将被替换' }}
+                        </el-tag>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+                </div>
+              </div>
+              <div class="hint muted">恢复开始后将暂停其他写入操作，并在暂存校验通过后再切换，失败会自动回滚。</div>
+            </template>
+          </div>
+          <template #footer>
+            <el-button @click="restoreOpen = false">取消</el-button>
+            <el-button type="primary" :loading="restoreSubmitting"
+                       :disabled="restoreInspecting || !restoreReport?.space_ok"
+                       @click="confirmRestore">确认恢复</el-button>
+          </template>
+        </el-dialog>
       </el-tab-pane>
 
       <el-tab-pane label="关于" name="about">

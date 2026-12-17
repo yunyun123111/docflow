@@ -31,6 +31,7 @@ class ParseResult:
     # 每页正文在 text 里的起始偏移：字段证据的字符偏移靠它换算成页码。
     # 空列表表示这份文件没有页的概念（Excel/纯文本），不猜页码。
     page_starts: list[int] = field(default_factory=list)
+    needs_review: bool = False
 
 
 def page_at(page_starts: list[int], offset: int) -> int | None:
@@ -110,7 +111,8 @@ def _parse_pdf(path: Path) -> ParseResult:
             used += len(piece) + 1      # +1 是 join 用的换行
         pages = doc.page_count
     res = ParseResult(text="\n".join(out), pages=pages, ocr_used=ocr_pages > 0,
-                      page_starts=page_starts)
+                      page_starts=page_starts,
+                      needs_review=bool(ocr_skipped or ocr_unavailable or ocr_empty or low_quality_pages))
     if ocr_pages:
         res.warnings.append(f"{ocr_pages}/{pages} 页由 OCR 识别")
     if ocr_skipped:
@@ -163,10 +165,17 @@ def _parse_excel(path: Path) -> ParseResult:
 def _parse_image(path: Path) -> ParseResult:
     if not OCR_AVAILABLE():
         raise ValueError("图片文件需要 OCR，但 OCR 未启用或依赖缺失")
-    from backend.services.ocr import ocr_image
+    from backend.services.ocr import ocr_image, take_quality
+    from backend.config import settings
 
     text = ocr_image(path)
-    return ParseResult(text=text, pages=1, ocr_used=True)
+    quality = take_quality()
+    warnings = []
+    if not text.strip():
+        warnings.append("图片 OCR 未识别到文字，请核对原件")
+    elif quality and quality.get("avg_score", 1.0) < settings.OCR_WARN_SCORE:
+        warnings.append("图片 OCR 识别质量差，请核对字段")
+    return ParseResult(text=text, pages=1, ocr_used=True, warnings=warnings, needs_review=bool(warnings))
 
 
 def OCR_AVAILABLE() -> bool:

@@ -8,10 +8,17 @@ import { fmtTime } from '../utils/format'
 const samples = ref<any[]>([])
 const templates = ref<any[]>([])
 const cats = ref<any[]>([])
+const metrics = ref<any>(null)
+const suggestions = ref<any[]>([])
+const snapshots = ref<any[]>([])
 const sampleLoading = ref(false)
 const tplLoading = ref(false)
 const learning = ref(false)
 const backfilling = ref(false)
+const evalDialog = ref(false)
+const evalLoading = ref(false)
+const evalResult = ref<any>(null)
+const evalTarget = ref<any>(null)
 const picked = ref<File | null>(null)
 const form = ref({ document_type: '', category_id: null as number | null })
 
@@ -29,6 +36,69 @@ async function loadTemplates() {
   try { templates.value = await http.get('/memory/templates') as any } finally { tplLoading.value = false }
 }
 async function loadCats() { cats.value = await http.get('/categories/flat') as any }
+async function loadMetrics() { metrics.value = await http.get('/memory/metrics') as any }
+async function loadSuggestions() { suggestions.value = await http.get('/rules/learning/suggestions') as any }
+async function loadSnapshots() { snapshots.value = await http.get('/memory/snapshots') as any }
+
+async function evaluateSuggestion(s: any) {
+  const candidate = {
+    name: `学习:${s.keyword}`,
+    pattern: s.keyword,
+    match_type: 'keyword',
+    field: 'any',
+    category_id: s.category_id,
+    document_type: s.document_type || '',
+    confidence: s.confidence || 0.7,
+    priority: 100,
+    enabled: true,
+  }
+  evalTarget.value = { label: `采纳学习建议「${s.keyword}」`, candidate_rule: candidate }
+  evalResult.value = null
+  evalDialog.value = true
+  evalLoading.value = true
+  try {
+    evalResult.value = await http.post('/memory/evaluate', { candidate_rule: candidate, action: 'test' })
+  } finally {
+    evalLoading.value = false
+  }
+}
+
+async function applyEvaluated() {
+  if (!evalTarget.value) return
+  await http.post('/memory/evaluate/apply', {
+    candidate_rule: evalTarget.value.candidate_rule,
+    label: evalTarget.value.label,
+    action: 'apply',
+  })
+  evalDialog.value = false
+  ElMessage.success('已保存配置快照并启用新规则')
+  await refreshAll()
+}
+
+async function saveManualSnapshot() {
+  const { value } = await ElMessageBox.prompt('快照说明', '保存配置快照', {
+    inputValue: '手动保存配置快照',
+    inputPattern: /\S+/,
+    inputErrorMessage: '请输入快照说明',
+  }).catch(() => ({ value: '' }))
+  if (!value) return
+  await http.post('/memory/snapshots', { label: value })
+  ElMessage.success('已保存配置快照')
+  await loadSnapshots()
+}
+
+async function restoreSnapshot(row: any) {
+  await ElMessageBox.confirm(
+    `恢复到快照「${row.label}」？不会改写已有档案文件和记录，后续识别与试算将按旧配置执行。`,
+    '撤回 / 恢复旧配置',
+    { type: 'warning', confirmButtonText: '确认恢复' },
+  )
+  await http.post(`/memory/snapshots/${row.id}/restore`)
+  ElMessage.success('已恢复到所选配置快照（旧档案未改动）')
+  await refreshAll()
+}
+
+const pct = (v: number | null | undefined) => (v == null ? '—' : `${(Number(v) * 100).toFixed(1)}%`)
 
 function onFile(file: any) {
   picked.value = file.raw || null
@@ -109,12 +179,104 @@ async function removeTemplate(row: any) {
   await loadTemplates()
 }
 
-function refreshAll() { loadCats(); loadSamples(); loadTemplates() }
+function refreshAll() { loadCats(); loadSamples(); loadTemplates(); loadMetrics(); loadSuggestions(); loadSnapshots() }
 onMounted(refreshAll)
 onActivated(refreshAll)
 </script>
 
 <template>
+  <el-card shadow="never" class="mb14">
+    <template #header>
+      <div class="head">
+        <span>学习质量评估（按单据类型统计）</span>
+        <el-button size="small" @click="loadMetrics">刷新统计</el-button>
+      </div>
+    </template>
+    <div v-if="metrics?.summary" class="row mb8">
+      <el-tag>总文档 {{ metrics.summary.total_docs }}</el-tag>
+      <el-tag type="info">自动归档 {{ metrics.summary.auto_archived_total }}</el-tag>
+      <el-tag :type="metrics.summary.auto_archive_error_rate > 0.1 ? 'danger' : 'success'">
+        自动归档错误率 {{ pct(metrics.summary.auto_archive_error_rate) }}
+      </el-tag>
+      <el-tag type="success">关键字段正确率 {{ pct(metrics.summary.key_field_accuracy) }}</el-tag>
+      <el-tag type="warning">人工修正 {{ metrics.summary.manual_correction_count }} 次</el-tag>
+    </div>
+    <el-table :data="metrics?.by_type || []" size="small">
+      <el-table-column prop="document_type" label="单据类型" width="140" />
+      <el-table-column prop="doc_count" label="文档数" width="80" />
+      <el-table-column prop="auto_archived_total" label="自动归档" width="90" />
+      <el-table-column label="自动归档错误率" width="130">
+        <template #default="{ row }">
+          {{ pct(row.auto_archive_error_rate) }}
+          <span v-if="row.auto_archived_errors" class="muted small">({{ row.auto_archived_errors }}/{{ row.auto_archived_total }})</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="关键字段正确率" width="130">
+        <template #default="{ row }">{{ pct(row.key_field_accuracy) }}</template>
+      </el-table-column>
+      <el-table-column label="人工修正次数" min-width="180">
+        <template #default="{ row }">
+          <b>{{ row.manual_correction_count }}</b>
+          <span v-if="row.manual_correction_count" class="muted small">
+            （分类 {{ row.category_corrections }} / 字段 {{ row.field_corrections }} / 撤销 {{ row.undo_count }}）
+          </span>
+        </template>
+      </el-table-column>
+    </el-table>
+  </el-card>
+
+  <el-card shadow="never" class="mb14">
+    <template #header>
+      <div class="head">
+        <span>候选学习建议（先试算再启用）</span>
+      </div>
+    </template>
+    <el-table v-if="suggestions.length" :data="suggestions" size="small">
+      <el-table-column prop="keyword" label="关键词" width="160" />
+      <el-table-column prop="document_type" label="单据类型" width="120" />
+      <el-table-column prop="category_path" label="建议分类" min-width="160" />
+      <el-table-column prop="count" label="纠错次数" width="90" />
+      <el-table-column prop="confidence" label="置信度" width="80" />
+      <el-table-column label="操作" width="140">
+        <template #default="{ row }">
+          <el-button size="small" type="primary" plain @click="evaluateSuggestion(row)">试算影响</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+    <el-empty v-else description="暂无待评估的纠错学习建议" :image-size="50" />
+  </el-card>
+
+  <el-card shadow="never" class="mb14">
+    <template #header>
+      <div class="head">
+        <span>规则与学习配置快照（停用 / 撤回 / 恢复旧配置）</span>
+        <el-button size="small" @click="saveManualSnapshot">保存当前快照</el-button>
+      </div>
+    </template>
+    <div class="desc">
+      修改或采纳规则前会自动保存配置快照。撤回或恢复旧配置时，<strong>旧档案文件和记录不会被批量改写</strong>，同一测试集将立即重现旧版识别结果。
+    </div>
+    <el-table :data="snapshots" size="small" max-height="260">
+      <el-table-column prop="id" label="版本" width="70" />
+      <el-table-column prop="label" label="变更说明" min-width="180" />
+      <el-table-column prop="rule_count" label="规则数" width="80" />
+      <el-table-column label="保存时间" width="160">
+        <template #default="{ row }"><span class="mono small muted">{{ fmtTime(row.created_at, true) }}</span></template>
+      </el-table-column>
+      <el-table-column label="状态" width="90">
+        <template #default="{ row }">
+          <el-tag v-if="row.reverted_at" size="small" type="info">已撤回</el-tag>
+          <el-tag v-else size="small" type="success">可恢复</el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="操作" width="130">
+        <template #default="{ row }">
+          <el-button size="small" text type="primary" @click="restoreSnapshot(row)">恢复此版本</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+  </el-card>
+
   <el-card shadow="never" class="mb14">
     <template #header>
       <div class="head">
@@ -219,6 +381,53 @@ onActivated(refreshAll)
         <el-tag v-for="f in features.anchors" :key="f" size="small" type="success" class="mr4">{{ f }}</el-tag>
         <span v-if="!features.anchors.length" class="muted small">这份样本没提出结构化字段</span>
       </div>
+    </template>
+  </el-dialog>
+
+  <el-dialog v-model="evalDialog" :title="evalTarget?.label || '历史样本试算结果'" width="820px">
+    <div v-loading="evalLoading">
+      <template v-if="evalResult">
+        <div class="row mb8">
+          <el-tag>测试样本 {{ evalResult.total_tested }} 份</el-tag>
+          <el-tag type="info">命中 {{ evalResult.hit_count }} 份（{{ pct(evalResult.hit_rate) }}）</el-tag>
+          <el-tag type="warning">结果变化 {{ evalResult.changed_count }} 份</el-tag>
+          <el-tag type="success">纠偏改善 {{ evalResult.improved_count }} 份</el-tag>
+          <el-tag :type="evalResult.misjudgment_count ? 'danger' : 'success'">
+            误判样例 {{ evalResult.misjudgment_count }} 份
+          </el-tag>
+        </div>
+        <div v-if="Object.keys(evalResult.hit_by_type || {}).length" class="muted small mb8">
+          命中分布：{{ Object.entries(evalResult.hit_by_type).map(([k, v]) => `${k} ${v}`).join(' · ') }}
+        </div>
+        <el-alert v-if="evalResult.misjudgment_count" type="error" :closable="false" class="mb8"
+                  :title="`发现 ${evalResult.misjudgment_count} 份误判样例，请核对后再决定是否启用`" />
+        <el-table v-if="evalResult.diffs?.length" :data="evalResult.diffs" size="small" max-height="340">
+          <el-table-column prop="filename" label="样本文件" min-width="160" show-overflow-tooltip />
+          <el-table-column label="原归档口径" width="120">
+            <template #default="{ row }">{{ row.ground_truth.document_type || '—' }}</template>
+          </el-table-column>
+          <el-table-column label="改动前" width="140">
+            <template #default="{ row }">{{ row.before.document_type }} ({{ Math.round(row.before.confidence * 100) }}%)</template>
+          </el-table-column>
+          <el-table-column label="改动后" width="140">
+            <template #default="{ row }">{{ row.after.document_type }} ({{ Math.round(row.after.confidence * 100) }}%)</template>
+          </el-table-column>
+          <el-table-column label="评估" width="90">
+            <template #default="{ row }">
+              <el-tag v-if="row.is_misjudgment" size="small" type="danger">误判</el-tag>
+              <el-tag v-else-if="row.is_improvement" size="small" type="success">改善</el-tag>
+              <el-tag v-else size="small" type="info">变化</el-tag>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-else description="试算对现有历史已归档样本无结果改动（旧档案未被改写）" :image-size="50" />
+      </template>
+    </div>
+    <template #footer>
+      <el-button @click="evalDialog = false">关闭</el-button>
+      <el-button v-if="evalTarget?.candidate_rule" type="primary" :disabled="evalLoading" @click="applyEvaluated">
+        保存快照并启用
+      </el-button>
     </template>
   </el-dialog>
 </template>

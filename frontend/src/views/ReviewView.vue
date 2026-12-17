@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import http from '../api/client'
 import DocPreview from '../components/DocPreview.vue'
 import { useResponsive } from '../composables/useResponsive'
@@ -38,8 +38,15 @@ async function loadQueue() {
   if (activeCluster.value >= clusters.value.length) activeCluster.value = 0
 }
 
-async function loadDetail(id: number) {
-  detail.value = await http.get(`/review/${id}`)
+let detailRequest = 0
+async function loadDetail(id: number, keepSelection = true) {
+  if (id !== activeId.value) return
+  const seq = ++detailRequest
+  const data = await http.get(`/review/${id}`)
+  if (seq !== detailRequest || id !== activeId.value) return
+  const preserve = keepSelection && detail.value?.id === id
+  detail.value = data
+  if (preserve) return
   pick.value = {
     category_id: detail.value.suggested_category_id ?? null,
     document_type: detail.value.document_type || '',
@@ -48,12 +55,32 @@ async function loadDetail(id: number) {
   }
 }
 
-watch(activeId, async (id) => {
-  if (id) {
-    await loadDetail(id)
-  } else {
-    detail.value = null
-  }
+watch(activeId, (id) => {
+  detail.value = null
+  newField.value = { name: '', value: '' }
+  if (id) loadDetail(id, false)
+})
+
+const naming = ref<any>(null)
+const savingFields = ref(0)
+const ready = computed(() => !!activeDoc.value && detail.value?.id === activeId.value
+  && !savingFields.value && !busy.value && !!naming.value && !naming.value.error)
+watch([() => detail.value, () => ({ ...pick.value })], ([doc, selection], _, cleanup) => {
+  naming.value = null
+  if (!doc || doc.id !== activeId.value) return
+  let cancelled = false
+  const timer = window.setTimeout(async () => {
+    try {
+      const plan = await http.post(`/review/${doc.id}/naming`, {
+        category_id: selection.category_id, document_type: selection.document_type || null,
+        filename: selection.filename || null, rename_template_id: selection.template_id,
+      })
+      if (!cancelled && doc.id === activeId.value) naming.value = plan
+    } catch {
+      if (!cancelled) naming.value = { error: true, preview: '预览失败，请刷新后重试' }
+    }
+  }, 100)
+  cleanup(() => { cancelled = true; window.clearTimeout(timer) })
 })
 
 watch(mode, (v) => localStorage.setItem('docflow_review_mode', v))
@@ -71,7 +98,7 @@ function why(d: any): string {
 
 async function approve() {
   const d = activeDoc.value
-  if (!d) return
+  if (!d || !ready.value) return
   busy.value = true
   try {
     const r: any = await http.post(`/review/${d.id}/approve`, {
@@ -94,11 +121,14 @@ async function approve() {
 
 async function skip() {
   const d = activeDoc.value
-  if (!d) return
-  await http.post(`/review/${d.id}/skip`)
-  ElMessage.success('已跳过（保留待整理）')
-  await step(1)
-  await loadQueue()
+  if (!d || busy.value || savingFields.value || detail.value?.id !== d.id) return
+  busy.value = true
+  try {
+    await http.post(`/review/${d.id}/skip`)
+    ElMessage.success('已跳过（保留待整理）')
+    await step(1)
+    await loadQueue()
+  } finally { busy.value = false }
 }
 
 async function recycle() {
@@ -122,7 +152,7 @@ async function step(delta: number) {
 
 async function approveSameType() {
   const d = activeDoc.value
-  if (!d) return
+  if (!d || !ready.value) return
   const same = queue.value.filter((x) => x.document_type === d.document_type && x.fingerprint === d.fingerprint)
   await ElMessageBox.confirm(`确认 ${same.length} 个同模板文档按「${d.document_type}」归档？`, '批量确认')
   const r: any = await http.post('/review/batch-approve', { ids: same.map((x) => x.id), category_id: pick.value.category_id })
@@ -132,11 +162,12 @@ async function approveSameType() {
 
 async function confirmCluster() {
   const g = activeGroup.value
-  if (!g) return
+  if (!g || busy.value) return
   busy.value = true
   try {
     const r: any = await http.post('/review/confirm-cluster', {
       fingerprint: g.fingerprint,
+      ids: g.ids,
       category_id: null,
       document_type: g.document_type || undefined,
       base_filename: g.base_filename || null,
@@ -161,13 +192,19 @@ async function loadSuggestions() {
 }
 
 async function saveField(row: any) {
-  const fields: Record<string, string> = {}
-  fields[row.name] = row.value
-  const updated = await http.patch(`/documents/${detail.value.id}`, { fields })
-  // 用后端返回覆盖本地字段：来源/置信度/出处必须跟着改。
-  // 留着旧的「规则 93%」配一个人工改过的值，比没有出处更误导。
-  if (updated?.fields) detail.value.fields = updated.fields
-  ElMessage.success('字段已修正')
+  const id = detail.value?.id
+  if (!id || id !== activeId.value) return
+  savingFields.value++
+  try {
+    const value = row.value
+    const updated = await http.patch(`/documents/${id}`, { fields: { [row.name]: value } })
+    if (id !== activeId.value || row.value !== value) return
+    Object.assign(row, updated.fields.find((f: any) => f.name === row.name))
+    detail.value = { ...detail.value, naming: updated.naming }
+    ElMessage.success('字段已修正')
+  } catch {
+    await loadDetail(id)
+  } finally { savingFields.value-- }
 }
 
 function confPct(v?: number | null): string {
@@ -230,11 +267,16 @@ async function addFieldHere() {
   const value = newField.value.value.trim()
   if (!name || !detail.value) { ElMessage.warning('先填字段名'); return }
   if (!value) { ElMessage.warning('字段值不能为空'); return }
-  await http.patch(`/documents/${detail.value.id}`, { fields: { [name]: value } })
-  newField.value = { name: '', value: '' }
-  ElMessage.success(`已添加字段「${name}」`)
-  await loadDetail(detail.value.id)
-  await loadQueue()
+  const id = detail.value.id
+  savingFields.value++
+  try {
+    await http.patch(`/documents/${id}`, { fields: { [name]: value } })
+    if (id !== activeId.value) return
+    newField.value = { name: '', value: '' }
+    ElMessage.success(`已添加字段「${name}」`)
+    await loadDetail(id)
+    await loadQueue()
+  } finally { savingFields.value-- }
 }
 
 async function onFieldsChanged() {
@@ -254,14 +296,29 @@ function skipReason(reason: string): string {
 }
 
 const skippedSegments = computed(() =>
-  (detail.value?.naming?.explain || []).filter((s: any) => !s.value))
+  (naming.value?.explain || []).filter((s: any) => !s.value))
+
+const missingConfiguredFields = computed(() => {
+  const defs = detail.value?.field_definitions || []
+  const have = new Set((detail.value?.fields || []).filter((f: any) => String(f.value || '').trim()).map((f: any) => f.name))
+  return defs.filter((d: any) => !have.has(d.name) && (d.required_when !== 'none' || ['船名', '货名', '数量'].includes(d.name)))
+})
+
+async function quickFillMissing(name: string, val: string) {
+  if (!val || !val.trim() || !detail.value) return
+  newField.value = { name, value: val.trim() }
+  await addFieldHere()
+}
 
 const namingPreview = computed(() =>
-  pick.value.filename || detail.value?.naming?.preview || '')
+  naming.value?.preview || '正在更新…')
 
 function onKey(e: KeyboardEvent) {
   const t = e.target as HTMLElement
-  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(t?.tagName)) return
+  if (busy.value || savingFields.value || e.defaultPrevented || e.repeat || e.isComposing ||
+      e.ctrlKey || e.metaKey || e.altKey || t?.isContentEditable ||
+      t?.closest('input, textarea, select, button, [role=button], [role=dialog]') ||
+      document.querySelector('.el-overlay:not([style*="display: none"])')) return
   if (mode.value === 'single') {
     if (e.key === 'j') step(1)
     else if (e.key === 'k') step(-1)
@@ -278,13 +335,14 @@ onMounted(async () => {
   cats.value = await http.get('/categories/flat')
   types.value = await http.get('/documents/types')
   templates.value = await http.get('/rules/templates/rename')
-  await loadQueue()
-  if (activeId.value) await loadDetail(activeId.value)
   await loadSuggestions()
+})
+onActivated(() => {
+  loadQueue()
   window.addEventListener('keydown', onKey)
 })
+onDeactivated(() => window.removeEventListener('keydown', onKey))
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
-onActivated(loadQueue)
 </script>
 
 <template>
@@ -296,7 +354,7 @@ onActivated(loadQueue)
       </el-radio-group>
       <span class="muted hint">机器把没把握的交给你；确认过的可存为样例，下次自动归档</span>
       <div class="grow" />
-      <el-button size="small" @click="loadQueue">刷新</el-button>
+      <el-button size="small" @click="onFieldsChanged">刷新</el-button>
     </div>
 
     <el-empty v-if="mode === 'single' && !queue.length" description="审核队列已清空 🎉" />
@@ -321,7 +379,7 @@ onActivated(loadQueue)
 
       <el-card class="decide" body-class="decide-body">
         <template #header>判定</template>
-        <template v-if="activeDoc">
+        <template v-if="activeDoc && detail?.id === activeId">
           <el-form label-position="top" size="small">
             <el-form-item label="归档分类">
               <el-select v-model="pick.category_id" placeholder="沿用机器建议" clearable style="width: 100%">
@@ -351,8 +409,8 @@ onActivated(loadQueue)
             </div>
             <div class="muted hint">按当前模板将命名为</div>
             <div class="mono naming-preview">{{ namingPreview }}</div>
-            <div v-if="detail.naming.source === 'learned'" class="muted hint naming-skip">
-              建议格式（学自你上次手改）：{{ detail.naming.pattern }}；归档即采用，可在上方「指定文件名」覆盖
+            <div v-if="naming?.source === 'learned'" class="muted hint naming-skip">
+              建议格式（学自你上次手改）：{{ naming.pattern }}；归档即采用，可在上方「指定文件名」覆盖
             </div>
             <div v-for="s in skippedSegments" :key="s.token" class="muted hint naming-skip">
               {{ '{' + s.token + '}' }}：{{ skipReason(s.reason) }}
@@ -362,6 +420,11 @@ onActivated(loadQueue)
           <div v-if="(detail?.parse_warnings || []).length" class="warn-box">
             <div v-for="(w, i) in detail.parse_warnings" :key="i" class="warn-line">⚠ {{ w }}</div>
           </div>
+
+          <el-alert v-if="(detail?.field_issues || []).length" type="warning" :closable="false" style="margin-bottom: 10px"
+                    :title="`字段校验提醒（${detail.field_issues.length} 项）`">
+            <div v-for="(iss, idx) in detail.field_issues" :key="idx" style="font-size: 11.5px">• {{ iss.message }}</div>
+          </el-alert>
 
           <div class="conf-box">
             <div>置信度 <b class="mono">{{ activeDoc.confidence != null ? Math.round(activeDoc.confidence * 100) + '%' : '—' }}</b></div>
@@ -380,6 +443,9 @@ onActivated(loadQueue)
                 </div>
                 <div class="field-meta">
                   <span class="conf" :class="confClass(f.confidence)">{{ confPct(f.confidence) }}</span>
+                  <span v-if="f.name === '数量' && detail?.normalized_quantity" class="muted">
+                    折算 {{ detail.normalized_quantity.value }} {{ detail.normalized_quantity.unit }}
+                  </span>
                   <span v-if="f.evidence?.page" class="muted">第{{ f.evidence.page }}页</span>
                   <span v-if="f.evidence?.snippet" class="snippet" :title="f.evidence.snippet">{{ f.evidence.snippet }}</span>
                   <span v-else-if="f.source === 'manual'" class="muted">人工填写，无自动出处</span>
@@ -392,6 +458,19 @@ onActivated(loadQueue)
                 </div>
               </div>
               <div v-if="!(detail?.fields || []).length" class="muted hint">没有识别到字段</div>
+              <div v-if="missingConfiguredFields.length" class="missing-defs">
+                <div class="muted hint" style="margin-bottom: 4px">待补业务字段：</div>
+                <div v-for="md in missingConfiguredFields" :key="md.name" class="field-row">
+                  <span class="muted">
+                    {{ md.name }}
+                    <el-tag v-if="md.required_when !== 'none'" size="small" type="danger" style="margin-left: 2px">必填</el-tag>
+                  </span>
+                  <el-input size="small" :placeholder="md.unit ? `填写（${md.unit}）` : '输入后回车保存'"
+                            @keyup.enter="(e: any) => quickFillMissing(md.name, e.target.value)"
+                            @change="(v: string) => quickFillMissing(md.name, v)" />
+                  <span class="muted hint">{{ md.unit || '' }}</span>
+                </div>
+              </div>
               <div class="add-field">
                 <el-input v-model="newField.name" size="small" placeholder="字段名，如 船名" style="width: 110px" />
                 <el-input v-model="newField.value" size="small" placeholder="值" style="flex: 1 1 auto" />
@@ -403,7 +482,7 @@ onActivated(loadQueue)
           <div class="ops">
             <el-checkbox v-model="saveSample">存为样例（下次同类自动归档）</el-checkbox>
             <div class="op-btns">
-              <el-button type="success" :loading="busy" @click="approve">归档 (A)</el-button>
+              <el-button type="success" :disabled="!ready" :loading="busy" @click="approve">归档 (A)</el-button>
               <el-button @click="skip">跳过 (S)</el-button>
             </div>
             <div class="op-btns">

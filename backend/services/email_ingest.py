@@ -12,6 +12,7 @@ from email.header import decode_header
 from pathlib import Path
 
 from backend.config import settings
+from backend.services import maintenance
 from backend.services.parser import get_file_type
 from backend.utils.fs import safe_filename, unique_filename
 from backend.utils.logger import get_logger
@@ -21,6 +22,7 @@ logger = get_logger("email")
 _thread: threading.Thread | None = None
 _stop = threading.Event()
 _active_cfg: tuple | None = None
+_poll_lock = threading.Lock()
 _status: dict = {"running": False, "last_poll": None, "last_new": 0, "error": ""}
 
 
@@ -54,10 +56,15 @@ def _save_seen(ids: set[str]) -> None:
 
 
 def _connect() -> imaplib.IMAP4:
-    m: imaplib.IMAP4 = (imaplib.IMAP4_SSL(settings.EMAIL_IMAP_HOST, settings.EMAIL_IMAP_PORT)
-                       if settings.EMAIL_SSL else imaplib.IMAP4(settings.EMAIL_IMAP_HOST, settings.EMAIL_IMAP_PORT))
-    m.login(settings.EMAIL_USER, settings.EMAIL_PASSWORD)
-    m.select("INBOX")
+    connection = imaplib.IMAP4_SSL if settings.EMAIL_SSL else imaplib.IMAP4
+    m = connection(settings.EMAIL_IMAP_HOST, settings.EMAIL_IMAP_PORT, timeout=20)
+    try:
+        m.login(settings.EMAIL_USER, settings.EMAIL_PASSWORD)
+        if m.select("INBOX")[0] != "OK":
+            raise RuntimeError("无法打开收件箱")
+    except Exception:
+        m.shutdown()
+        raise
     return m
 
 
@@ -77,9 +84,6 @@ def _whitelisted(sender: str) -> bool:
 
 
 def _extract_attachments(msg, hint: str, saved: list[Path], hints: dict[str, str]) -> None:
-    from backend.database import SessionLocal
-    from backend.services.pipeline import pipeline
-
     for part in msg.walk():
         if part.get_content_maintype() == "multipart":
             continue
@@ -109,8 +113,30 @@ def _is_seen(key: str) -> bool:
     return key in _seen_cache
 
 
+def test_connection() -> dict:
+    """只测试 IMAP 登录与收件箱状态，不下载附件、不标记已读、不入队。"""
+    with _poll_lock:
+        m = _connect()
+        try:
+            typ, data = m.uid("search", None, "UNSEEN")
+            if typ != "OK":
+                raise RuntimeError("查询未读邮件失败")
+            ids = data[0].split() if data and data[0] else []
+            return {"unseen": len(ids)}
+        finally:
+            try:
+                m.logout()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def poll_once() -> list[Path]:
-    """拉一轮新邮件附件。异常吞掉并记录状态，线程安全。"""
+    """立即收取和后台轮询串行执行，后台异常由调度循环接收。"""
+    with maintenance.access(), _poll_lock:
+        return _poll()
+
+
+def _poll() -> list[Path]:
     if not (settings.EMAIL_ENABLED and settings.EMAIL_IMAP_HOST and settings.EMAIL_USER):
         return []
     from backend.database import SessionLocal
@@ -118,17 +144,22 @@ def poll_once() -> list[Path]:
 
     saved: list[Path] = []
     hints: dict[str, str] = {}
+    pending = []
+    error = ""
     try:
         m = _connect()
         try:
             typ, data = m.uid("search", None, "UNSEEN")
-            ids = data[0].split() if typ == "OK" and data and data[0] else []
+            if typ != "OK":
+                raise RuntimeError("查询未读邮件失败")
+            ids = data[0].split() if data and data[0] else []
             for uid in ids:
                 key = f"{settings.EMAIL_USER}:{uid.decode()}"
                 if _is_seen(key):
                     continue
                 typ, msgdata = m.uid("fetch", uid, "(BODY.PEEK[])")
                 if typ != "OK" or not msgdata or not isinstance(msgdata[0], tuple):
+                    error = "部分邮件读取失败，未收取的邮件将在下次重试"
                     continue
                 msg = email.message_from_bytes(msgdata[0][1])
                 sender = _decoded(msg.get("From", ""))
@@ -139,8 +170,14 @@ def poll_once() -> list[Path]:
                 hint = _category_hint(subject)
                 before = len(saved)
                 _extract_attachments(msg, hint, saved, hints)
+                pending.append((uid, key, len(saved) > before))
+            # 只有整批附件已入队才确认邮件，失败时保留未读状态。
+            if saved:
+                with SessionLocal() as db:
+                    pipeline.start_files_job(db, saved, kind="email", source="email", hints=hints)
+            for uid, key, has_files in pending:
                 _mark_seen(key)
-                if len(saved) > before:
+                if has_files:
                     try:
                         m.uid("store", uid, "+FLAGS", "\\Seen")
                     except Exception:  # noqa: BLE001
@@ -150,14 +187,13 @@ def poll_once() -> list[Path]:
                 m.logout()
             except Exception:  # noqa: BLE001
                 pass
-        error = ""
+        if error:
+            raise RuntimeError(error)
     except Exception as e:  # noqa: BLE001
         logger.warning("邮箱轮询失败: %s", e)
-        saved, error = [], str(e)
-
-    if saved:
-        with SessionLocal() as db:
-            pipeline.start_files_job(db, saved, kind="email", source="email", hints=hints)
+        _status.update(last_poll=datetime.now().isoformat(timespec="seconds"),
+                       last_new=0, error=str(e))
+        raise
     _status.update(last_poll=datetime.now().isoformat(timespec="seconds"),
                    last_new=len(saved), error=error)
     return saved
@@ -176,7 +212,10 @@ def _mark_seen(key: str) -> None:
 
 def _loop(stop: threading.Event) -> None:
     while not stop.is_set():
-        poll_once()
+        try:
+            poll_once()
+        except Exception:  # 错误已记录，临时断网后下一轮继续
+            pass
         stop.wait(max(30, settings.EMAIL_POLL_INTERVAL))
     if stop is _stop:
         _status["running"] = False

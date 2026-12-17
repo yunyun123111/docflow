@@ -14,6 +14,7 @@ const ov = ref<any>({})
 const quality = ref<any>({})
 const ops = ref<any[]>([])
 const recent = ref<any[]>([])
+const workspace = ref<any>({ summary: { todo_counts: {} }, todos: [] })
 const status = ref<any>(null)
 const info = ref<any>(null)
 const failed = ref<string[]>([])
@@ -48,6 +49,7 @@ const kpis = computed(() => [
 const OP_LABEL: Record<string, string> = {
   upload: '入库', archive: '归档', rename: '重命名', move: '移动', delete: '移入回收站',
   restore: '恢复', purge: '彻底删除', review: '人工审核', undo: '撤销整理', fix: '修正',
+  duplicate_primary: '选择主件', duplicate_restore: '撤回关联',
 }
 const OP_GLYPH: Record<string, string> = {
   upload: '↑', archive: '✓', rename: '✎', move: '⇄', delete: '⌫',
@@ -89,6 +91,7 @@ async function load() {
     grab('quality', '/dashboard/quality', (v) => { quality.value = v }),
     grab('ops', '/dashboard/recent-operations', (v) => { ops.value = v as any }),
     grab('recent', '/documents', (v) => { recent.value = v.items || [] }, { params: { limit: 6 } }),
+    grab('workspace', '/workspace/overview', (v) => { workspace.value = v }, { params: { include_closed: false } }),
     grab('status', '/system/status', (v) => { status.value = v }),
     grab('info', '/system/info', (v) => { info.value = v }),
   ])
@@ -292,6 +295,40 @@ function openDoc(d: any) {
       </el-card>
     </div>
 
+    <el-card class="page-card">
+      <template #header>
+        <div class="row-between">
+          <span>工作台待办（{{ workspace.summary?.todo_counts?.total_open ?? 0 }}） · 跟踪 {{ workspace.summary?.contract_count ?? 0 }} 份合同</span>
+          <div class="todo-pills">
+            <el-button size="small" text type="warning" @click="router.push({ path: '/workspace', query: { kind: 'review' } })">
+              待审核 {{ workspace.summary?.todo_counts?.review ?? 0 }}
+            </el-button>
+            <el-button size="small" text type="warning" @click="router.push({ path: '/workspace', query: { kind: 'missing' } })">
+              缺件 {{ workspace.summary?.todo_counts?.missing ?? 0 }}
+            </el-button>
+            <el-button size="small" text type="danger" @click="router.push({ path: '/workspace', query: { kind: 'due' } })">
+              到期/逾期 {{ workspace.summary?.todo_counts?.due ?? 0 }}
+            </el-button>
+            <el-button size="small" text type="info" @click="router.push({ path: '/workspace', query: { kind: 'discrepancy' } })">
+              差额 {{ workspace.summary?.todo_counts?.discrepancy ?? 0 }}
+            </el-button>
+            <el-button size="small" type="primary" plain @click="router.push('/workspace')">进入工作台 →</el-button>
+          </div>
+        </div>
+      </template>
+      <div v-if="(workspace.todos || []).length" class="ws-preview">
+        <div v-for="t in (workspace.todos || []).slice(0, 5)" :key="t.todo_key" class="ws-row">
+          <el-tag size="small" :type="t.kind === 'due' ? 'danger' : t.kind === 'missing' ? 'warning' : 'info'">
+            {{ t.kind_label }}
+          </el-tag>
+          <span class="ws-title">{{ t.title }}</span>
+          <span class="hint muted">{{ t.detail }}</span>
+          <el-button link size="small" type="primary" @click="router.push({ path: '/workspace', query: { kind: t.kind } })">处理</el-button>
+        </div>
+      </div>
+      <div v-else class="hint muted">当前没有待审核、缺件、到期或差额待办 ✓</div>
+    </el-card>
+
     <div class="sec-head">
       <span class="sec-title green">最近入库</span>
       <a class="sec-link" @click="router.push('/library')">查看全部 →</a>
@@ -422,6 +459,11 @@ function openDoc(d: any) {
 .issue.error { background: var(--el-color-danger-light-9); }
 .issue b { color: var(--df-ink); }
 .dash-retry { margin-bottom: 12px; border-radius: var(--df-radius-sm); }
+.todo-pills { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+.ws-preview { display: flex; flex-direction: column; gap: 6px; }
+.ws-row { display: flex; gap: 8px; align-items: center; padding: 6px 10px; border-radius: 10px; background: var(--df-surface-2); }
+.ws-title { font-size: 13px; font-weight: 600; white-space: nowrap; }
+.ws-row .hint { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .tile { padding: 12px 12px 10px; }
 .tile-meta { text-align: center; margin-top: 2px; }

@@ -379,3 +379,27 @@ def test_existing_instance_recovers_when_old_process_just_exited(monkeypatch, tm
     assert desktop_app._handle_existing_instance(lock.read(), lock, log) is False
     assert not lock.path.exists()
     assert opened == []
+
+
+@pytest.mark.parametrize("argument, opens_browser", [("--serve", False), ("--no-window", True)])
+def test_serve_runs_without_opening_a_browser(argument, opens_browser, monkeypatch, tmp_path):
+    import desktop_app
+    from backend.services import brand_guard
+
+    class FinishedServer(_FakeServer):
+        def __init__(self, host, port, log):
+            super().__init__(port)
+            self.thread = types.SimpleNamespace(is_alive=lambda: False)
+
+    opened = []
+    monkeypatch.setattr("backend.config.BASE_DIR", tmp_path)
+    monkeypatch.setattr(brand_guard, "enforce", lambda: None)
+    monkeypatch.setattr(brand_guard, "blocked", lambda: (False, ""))
+    monkeypatch.setattr(brand_guard, "report", lambda: {})
+    monkeypatch.setattr(desktop_app, "Server", FinishedServer)
+    monkeypatch.setattr(desktop_app, "wait_ready", lambda *args: True)
+    monkeypatch.setattr(desktop_app, "free_port", lambda port, host: port)
+    monkeypatch.setattr(desktop_app, "local_ip", lambda: "127.0.0.1")
+    monkeypatch.setattr(desktop_app.webbrowser, "open", opened.append)
+    assert desktop_app.main([argument, "--port", "18888"]) == 0
+    assert bool(opened) is opens_browser

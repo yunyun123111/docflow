@@ -100,6 +100,8 @@ def storage(db: Session) -> dict:
 
 
 def recent_operations(db: Session, limit: int = 20) -> list[dict]:
+    from backend.services.archive import operation_detail
+
     rows = db.query(OperationLog).order_by(OperationLog.id.desc()).limit(limit).all()
-    return [{"id": r.id, "op": r.op, "document_id": r.document_id, "detail": r.detail,
+    return [{"id": r.id, "op": r.op, "document_id": r.document_id, "detail": operation_detail(r),
              "result": r.result, "created_at": r.created_at.isoformat(timespec="seconds")} for r in rows]

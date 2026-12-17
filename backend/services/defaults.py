@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from backend.models import Category, CategoryKeyword, ClassifyRule, DocRequirement, RenameTemplate
+from backend.models import Category, CategoryKeyword, ClassifyRule, DocRequirement, FieldDefinition, RenameTemplate
 
 DEFAULT_TREE: dict[str, tuple[list[str], list[str]]] = {
     "合同": (["采购合同", "销售合同", "框架合同", "补充协议", "结算单", "货权转移"],
@@ -36,6 +36,78 @@ DEFAULT_REQUIREMENTS: dict[str, list[str]] = {
     "销售合同": ["发票", "结算单", "提货单"],
     "采购合同": ["发票", "结算单", "入库单"],
 }
+
+# 默认业务字段定义（document_type="" 为通用默认，按单据类型可覆盖必填/别名/提取/校验）
+DEFAULT_FIELD_DEFINITIONS: list[dict] = [
+    {
+        "document_type": "", "name": "船名", "field_type": "text", "unit": "",
+        "aliases": ["船舶名称", "船只", "轮船", "船号", "Vessel", "M/V"],
+        "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
+        "validation_rule": {}, "sort_order": 10, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "货名", "field_type": "text", "unit": "",
+        "aliases": ["货物名称", "货物或应税劳务名称", "品名", "品种", "矿种", "标的物", "标的", "商品名称"],
+        "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
+        "validation_rule": {}, "sort_order": 20, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "数量", "field_type": "quantity", "unit": "吨",
+        "aliases": ["合同数量", "约定数量", "结算数量", "结算重量", "结算量", "交货数量", "提货数量",
+                    "出库数量", "入库数量", "实收数量", "实发数量", "实提数量", "净重", "重量", "吨数"],
+        "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
+        "validation_rule": {"min": 0, "check_qty_price_total": True, "tolerance_pct": 1.0},
+        "sort_order": 30, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "数量单位", "field_type": "text", "unit": "",
+        "aliases": ["计量单位", "单位"],
+        "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
+        "validation_rule": {}, "sort_order": 35, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "单价", "field_type": "money", "unit": "元",
+        "aliases": ["含税单价", "结算单价", "合同单价", "成交单价"],
+        "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
+        "validation_rule": {"min": 0}, "sort_order": 40, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "金额", "field_type": "money", "unit": "元",
+        "aliases": ["合同总金额", "价税合计", "合计金额", "结算金额", "总金额"],
+        "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
+        "validation_rule": {"min": 0}, "sort_order": 50, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "日期", "field_type": "date", "unit": "",
+        "aliases": ["签订日期", "签约时间", "开票日期", "结算日期", "出单日期", "交易日期"],
+        "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
+        "validation_rule": {}, "sort_order": 60, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "合同编号", "field_type": "identifier", "unit": "",
+        "aliases": ["合同号", "协议编号", "订单编号"],
+        "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
+        "validation_rule": {}, "sort_order": 70, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "单据编号", "field_type": "identifier", "unit": "",
+        "aliases": ["发票号码", "提单号", "结算单号", "入库单号", "出库单号", "回单号"],
+        "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
+        "validation_rule": {}, "sort_order": 80, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "公司名称", "field_type": "text", "unit": "",
+        "aliases": ["我方单位", "我方公司"],
+        "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
+        "validation_rule": {}, "sort_order": 90, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "对方单位", "field_type": "text", "unit": "",
+        "aliases": ["客户", "客户名称", "购买方", "销售方", "供方", "需方", "往来单位"],
+        "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
+        "validation_rule": {}, "sort_order": 100, "is_builtin": True,
+    },
+]
 
 
 def seed_defaults(db: Session) -> None:
@@ -108,6 +180,11 @@ def seed_missing(db: Session) -> None:
             if (contract_role, req_role) not in have_req:
                 db.add(DocRequirement(contract_role=contract_role, required_role=req_role))
                 added = True
+
+    if db.query(FieldDefinition).count() == 0:
+        for item in DEFAULT_FIELD_DEFINITIONS:
+            db.add(FieldDefinition(**item))
+        added = True
 
     if added:
         db.commit()

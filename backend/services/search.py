@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from sqlalchemy import text as sql_text
+from sqlalchemy import bindparam, or_, select, text as sql_text
 from sqlalchemy.orm import Session
 
 from backend.models import Document, DocumentField
@@ -22,35 +22,34 @@ def _fts_query(q: str) -> str:
     return " AND ".join('"' + space_cjk(t).replace('"', '""') + '"' for t in tokens)
 
 
-def fts_search(db: Session, q: str, limit: int = 200) -> dict[int, str]:
+def fts_search(db: Session, q: str, limit: int = 200, *, page_ids: list[int] | None = None) -> dict[int, str]:
     """返回 {doc_id: 命中片段}，按 bm25 排序。"""
     query = _fts_query(q)
-    if not query:
+    if not query or page_ids == []:
         return {}
     from backend.models import unspace_cjk
 
-    rows = db.execute(
-        sql_text("""
+    sql = """
             SELECT rowid, snippet(documents_fts, 0, '【', '】', ' ', 32) AS snip
             FROM documents_fts WHERE documents_fts MATCH :q
-            ORDER BY bm25(documents_fts) LIMIT :lim
-        """),
-        {"q": query, "lim": limit},
-    ).fetchall()
+        """
+    if page_ids is None:
+        stmt = sql_text(sql + " ORDER BY bm25(documents_fts) LIMIT :lim")
+        rows = db.execute(stmt, {"q": query, "lim": limit})
+    else:
+        stmt = sql_text(sql + " AND rowid IN :ids").bindparams(bindparam("ids", expanding=True))
+        rows = db.execute(stmt, {"q": query, "ids": page_ids})
     return {int(r[0]): unspace_cjk(r[1] or "") for r in rows}
 
 
-def like_ids(db: Session, q: str) -> set[int]:
+def _like_filter(q: str):
     like = f"%{q}%"
-    ids: set[int] = set()
-    ids.update(r[0] for r in db.query(Document.id).filter(
-        Document.original_filename.like(like) | Document.current_filename.like(like)
-        | Document.title.like(like) | Document.document_type.like(like)).all())
-    ids.update(r[0] for r in db.query(DocumentField.document_id).filter(DocumentField.value.like(like)).all())
-    return ids
+    return or_(Document.original_filename.like(like), Document.current_filename.like(like),
+               Document.title.like(like), Document.document_type.like(like),
+               Document.id.in_(select(DocumentField.document_id).where(DocumentField.value.like(like))))
 
 
-def pinyin_ids(db: Session, q: str) -> set[int]:
+def _pinyin_types(db: Session, q: str) -> set[str]:
     """首字母/全拼 搜索文档类型（如 'ht' → 合同）。"""
     if not q.isascii() or len(q) < 2:
         return set()
@@ -65,9 +64,14 @@ def pinyin_ids(db: Session, q: str) -> set[int]:
         init = "".join(lazy_pinyin(name, style=Style.FIRST_LETTER)).lower()
         if q.lower() in full or q.lower() in init:
             hit_types.add(name)
-    if not hit_types:
-        return set()
-    return {r[0] for r in db.query(Document.id).filter(Document.document_type.in_(hit_types)).all()}
+    return hit_types
+
+
+def document_filter(db: Session, q: str):
+    """文档库先在数据库内筛选全部匹配项，再分页，片段只取当前页。"""
+    fts = sql_text("SELECT rowid FROM documents_fts WHERE documents_fts MATCH :query").bindparams(
+        query=_fts_query(q))
+    return or_(Document.id.in_(fts), _like_filter(q), Document.document_type.in_(_pinyin_types(db, q)))
 
 
 def search_ids(db: Session, q: str) -> tuple[list[int], dict[int, str]]:
@@ -76,7 +80,8 @@ def search_ids(db: Session, q: str) -> tuple[list[int], dict[int, str]]:
     if not q:
         return [], {}
     fts = fts_search(db, q)
-    extra = (like_ids(db, q) | pinyin_ids(db, q)) - set(fts)
+    extra = {r[0] for r in db.query(Document.id).filter(
+        or_(_like_filter(q), Document.document_type.in_(_pinyin_types(db, q))))} - set(fts)
     ordered_fts = list(fts)
     if extra:
         rows = db.query(Document.id).filter(Document.id.in_(extra)).order_by(Document.created_at.desc()).all()

@@ -12,12 +12,13 @@ from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.database import get_db
-from backend.models import Category, DocumentSample, NamingPattern, RecognitionTemplate
+from backend.models import Category, ClassifyRule, DocumentSample, NamingPattern, RecognitionTemplate
 from backend.schemas import (
-    NamingPatternPatchRequest, SamplePatchRequest, TemplatePatchRequest,
+    NamingPatternPatchRequest, RuleApplyRequest, RuleEvaluateRequest,
+    SamplePatchRequest, SnapshotCreateRequest, TemplatePatchRequest,
 )
 from backend.services import fields as fields_service
-from backend.services import memory, naming, naming_memory
+from backend.services import learning_eval, memory, naming, naming_memory
 from backend.services.parser import parse_file
 from backend.services.uploads import stage_uploads
 
@@ -101,6 +102,8 @@ def patch_sample(sample_id: int, req: SamplePatchRequest, db: Session = Depends(
     for key in ("document_type", "category_id", "enabled", "note"):
         if key in data and data[key] is not None:
             setattr(s, key, data[key])
+    learning_eval.capture_snapshot(db, label=f"调整样本「{s.name}」前", reason="auto_sample",
+                                 target_kind="sample", target_id=s.id, commit=False)
     db.commit()
     return _sample_out(s, db)
 
@@ -185,6 +188,8 @@ def patch_template(template_id: int, req: TemplatePatchRequest, db: Session = De
         if not keep:
             raise HTTPException(400, "关键字段至少要选一个已支持的字段")
         t.require_fields = memory.dumps(keep)
+    learning_eval.capture_snapshot(db, label=f"调整模板「{t.document_type}」前", reason="auto_template",
+                                 target_kind="template", target_id=t.id, commit=False)
     for key in ("category_id", "enabled", "note"):
         if key in data and data[key] is not None:
             setattr(t, key, data[key])
@@ -284,3 +289,104 @@ def list_thresholds():
             "sample_auto_confidence": settings.SAMPLE_AUTO_CONFIDENCE,
             "template_confidence": settings.TEMPLATE_CONFIDENCE,
             "auto_archive_threshold": settings.AUTO_ARCHIVE_THRESHOLD}
+
+
+@router.post("/evaluate", summary="在历史审核样本上试算规则影响")
+def evaluate_rule(req: RuleEvaluateRequest, db: Session = Depends(get_db)):
+    try:
+        return learning_eval.evaluate_rule(
+            db,
+            candidate_rule=req.candidate_rule.model_dump() if req.candidate_rule else None,
+            rule_id=req.rule_id,
+            action=req.action,
+            doc_ids=req.doc_ids,
+            document_type=req.document_type,
+            limit=req.limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/evaluate/apply", summary="保存配置快照并应用候选/启用规则")
+def apply_evaluated_rule(req: RuleApplyRequest, db: Session = Depends(get_db)):
+    summary = req.eval_summary
+    if summary is None and (req.candidate_rule or req.rule_id is not None):
+        summary = learning_eval.evaluate_rule(
+            db,
+            candidate_rule=req.candidate_rule.model_dump() if req.candidate_rule else None,
+            rule_id=req.rule_id,
+            action=req.action,
+        )
+        summary = {
+            "total_tested": summary["total_tested"],
+            "hit_count": summary["hit_count"],
+            "changed_count": summary["changed_count"],
+            "regressed_count": summary["regressed_count"],
+        }
+
+    snap = learning_eval.capture_snapshot(
+        db,
+        label=req.label or (req.candidate_rule.name if req.candidate_rule else f"变更规则 #{req.rule_id}"),
+        reason="auto_eval",
+        target_kind="classify_rule",
+        target_id=req.rule_id,
+        eval_summary=summary,
+        commit=False,
+    )
+
+    if req.rule_id is not None:
+        rule = db.get(ClassifyRule, req.rule_id)
+        if not rule:
+            raise HTTPException(404, "规则不存在")
+        if req.action == "disable":
+            rule.enabled = False
+        elif req.action == "enable":
+            rule.enabled = True
+        elif req.candidate_rule:
+            for k, v in req.candidate_rule.model_dump().items():
+                setattr(rule, k, v)
+        else:
+            rule.enabled = True
+    elif req.candidate_rule is not None:
+        rule = ClassifyRule(**req.candidate_rule.model_dump())
+        db.add(rule)
+    else:
+        raise HTTPException(400, "缺少规则参数")
+
+    db.commit()
+    db.refresh(rule)
+    return {
+        "ok": True,
+        "snapshot_id": snap.id,
+        "rule": {
+            "id": rule.id, "name": rule.name, "pattern": rule.pattern,
+            "match_type": rule.match_type, "field": rule.field,
+            "category_id": rule.category_id, "document_type": rule.document_type,
+            "confidence": rule.confidence, "priority": rule.priority, "enabled": rule.enabled,
+        },
+        "eval_summary": summary,
+    }
+
+
+@router.get("/metrics", summary="按单据类型统计学习质量")
+def learning_metrics(db: Session = Depends(get_db)):
+    return learning_eval.quality_metrics(db)
+
+
+@router.get("/snapshots", summary="配置快照列表")
+def list_snapshots(limit: int = 30, db: Session = Depends(get_db)):
+    return learning_eval.list_snapshots(db, limit=limit)
+
+
+@router.post("/snapshots", summary="保存当前配置快照")
+def create_snapshot(req: SnapshotCreateRequest, db: Session = Depends(get_db)):
+    snap = learning_eval.capture_snapshot(db, label=req.label, reason="manual")
+    return {"ok": True, "id": snap.id, "label": snap.label}
+
+
+@router.post("/snapshots/{snapshot_id}/restore", summary="撤回并恢复旧配置快照")
+def restore_snapshot(snapshot_id: int, db: Session = Depends(get_db)):
+    try:
+        return learning_eval.restore_snapshot(db, snapshot_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc

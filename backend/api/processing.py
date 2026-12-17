@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session
 from backend.config import settings
 from backend.database import get_db
 from backend.models import ProcessingJob
-from backend.schemas import ProcessRequest
+from backend.schemas import DryRunConfirmItem, DryRunConfirmRequest, ProcessRequest
+from backend.services import dry_run
 from backend.services.pipeline import pipeline
 from backend.utils.logger import get_logger
 
@@ -39,6 +40,40 @@ def start_job(req: ProcessRequest, db: Session = Depends(get_db)):
     return _job_out(job)
 
 
+@router.post("/dry-run")
+def dry_run_preview(req: ProcessRequest, db: Session = Depends(get_db)):
+    try:
+        return dry_run.preview_dir(db, req.source_dir, recursive=req.recursive)
+    except (FileNotFoundError, ValueError, PermissionError) as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.post("/dry-run/confirm")
+def dry_run_confirm(req: DryRunConfirmRequest, db: Session = Depends(get_db)):
+    try:
+        return dry_run.confirm_batch(db, req.source_dir, req.items)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.post("/dry-run/target")
+def dry_run_target(req: DryRunConfirmItem, db: Session = Depends(get_db)):
+    try:
+        return dry_run.preview_target(db, req)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/jobs/{job_id}/undo")
+def undo_job_batch(job_id: int, db: Session = Depends(get_db)):
+    try:
+        return dry_run.undo_batch(db, job_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+
+
 @router.get("/jobs/current")
 def current_job(db: Session = Depends(get_db)):
     j = db.query(ProcessingJob).filter(ProcessingJob.status == "running") \
@@ -60,7 +95,7 @@ def job_detail(job_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/jobs/{job_id}/documents")
-def job_documents(job_id: int, limit: int = 200, db: Session = Depends(get_db)):
+def job_documents(job_id: int, limit: int = 200, offset: int = 0, db: Session = Depends(get_db)):
     """本次任务处理过的文档清单（前端「整理结果」直接点开预览）。"""
     from backend.api.documents import _brief
     from backend.models import Document
@@ -68,7 +103,7 @@ def job_documents(job_id: int, limit: int = 200, db: Session = Depends(get_db)):
     if not db.get(ProcessingJob, job_id):
         raise HTTPException(404, "任务不存在")
     rows = (db.query(Document).filter(Document.job_id == job_id)
-            .order_by(Document.id.desc()).limit(min(limit, 500)).all())
+            .order_by(Document.id.desc()).offset(max(0, offset)).limit(max(1, min(limit, 500))).all())
     return [_brief(d) for d in rows]
 
 

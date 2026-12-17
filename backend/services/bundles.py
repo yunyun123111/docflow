@@ -19,9 +19,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.config import settings
+from backend.services.duplicates import business_documents
 from backend.models import (
     Bundle, BundleItem, Category, DocRequirement, Document, DocumentField,
-    STATUS_ARCHIVED, STATUS_RECYCLED,
+    STATUS_ARCHIVED, STATUS_DUPLICATE, STATUS_RECYCLED,
 )
 
 CONTRACT_ROLES = ("销售合同", "采购合同", "框架合同", "补充协议")
@@ -224,7 +225,7 @@ def attach_document(db: Session, doc: Document, added_by: str = "auto",
 
 def _attach_document(db: Session, doc: Document, added_by: str = "auto",
                      role: str | None = None) -> Bundle | None:
-    if doc.status == STATUS_RECYCLED:
+    if doc.status in (STATUS_RECYCLED, STATUS_DUPLICATE):
         return None
     _, _, norm_no, _, _, _ = _helpers()
     fields = field_map(db, [doc.id]).get(doc.id, {})
@@ -356,7 +357,13 @@ def refresh_bundle(db: Session, bundle: Bundle) -> Bundle:
     if not items:
         return bundle
     docs = {i.document_id: db.get(Document, i.document_id) for i in items}
-    docs = {k: v for k, v in docs.items() if v is not None and v.status != STATUS_RECYCLED}
+    docs = {d.id: d for d in business_documents([v for v in docs.values() if v is not None])}
+    items = [i for i in items if i.document_id in docs]
+    if not items:
+        bundle.amount = None
+        bundle.direction = ""
+        bundle.sign_date = ""
+        return bundle
     fmap = field_map(db, list(docs))
     roles = {i.role for i in items}
     anchors = [i for i in items if is_contract_role(i.role)]
@@ -407,9 +414,18 @@ def requirements_map(db: Session) -> dict[str, list[DocRequirement]]:
 
 def _doc_out(doc: Document, fields: dict[str, str], item: BundleItem) -> dict:
     _, _, _, _, to_date, to_decimal = _helpers()
-    from backend.services.fields import FIELD_AMOUNT, FIELD_DATE
+    from backend.services import archive_ledger
+    from backend.services.fields import (
+        FIELD_AMOUNT, FIELD_DATE, FIELD_GOODS, FIELD_QUANTITY, FIELD_QUANTITY_UNIT, FIELD_UNIT_PRICE, FIELD_VESSEL,
+    )
     from backend.services.recycle import doc_file_missing
 
+    raw_amount = to_decimal(fields.get(FIELD_AMOUNT, ""))
+    signed_amt, is_refund = (
+        archive_ledger.signed_payment_amount(doc, raw_amount)
+        if item.role in ("银行回单", "收付款凭证") or (doc.document_type or "") in ("银行回单", "收付款凭证")
+        else (raw_amount, False)
+    )
     return {
         "item_id": item.id, "document_id": doc.id, "role": item.role,
         "contract_no": item.contract_no,
@@ -417,8 +433,15 @@ def _doc_out(doc: Document, fields: dict[str, str], item: BundleItem) -> dict:
         "file_type": doc.file_type, "document_type": doc.document_type,
         "status": doc.status, "confidence": doc.confidence, "added_by": item.added_by,
         "has_seal": doc.has_seal,
-        "amount": to_decimal(fields.get(FIELD_AMOUNT, "")),
+        "amount": raw_amount,
+        "signed_amount": signed_amt,
+        "is_refund": is_refund,
         "doc_date": to_date(fields.get(FIELD_DATE, "")),
+        "quantity": fields.get(FIELD_QUANTITY, "") or None,
+        "quantity_unit": fields.get(FIELD_QUANTITY_UNIT, ""),
+        "unit_price": to_decimal(fields.get(FIELD_UNIT_PRICE, "")),
+        "goods": fields.get(FIELD_GOODS, ""),
+        "vessel": fields.get(FIELD_VESSEL, ""),
         "file_exists": not doc_file_missing(doc),
     }
 
@@ -436,10 +459,7 @@ def _prefetch_bundles(db: Session, bundle_ids: list[int]
         doc_ids.add(it.document_id)
     if not doc_ids:
         return items_by_bundle, {}, {}
-    docs_by_id = {
-        d.id: d for d in db.query(Document).filter(
-            Document.id.in_(doc_ids), Document.status != STATUS_RECYCLED).all()
-    }
+    docs_by_id = {d.id: d for d in business_documents(db.query(Document).filter(Document.id.in_(doc_ids)).all())}
     fmap = field_map(db, list(docs_by_id))
     return items_by_bundle, docs_by_id, fmap
 
@@ -463,8 +483,7 @@ def bundle_report(db: Session, bundle: Bundle, reqs: dict[str, list[DocRequireme
     else:
         items = sorted(items_of(db, bundle.id), key=lambda i: (0 if is_contract_role(i.role) else 1, i.id))
         docs = {i.document_id: db.get(Document, i.document_id) for i in items}
-        docs = {k: v for k, v in docs.items()
-                if v is not None and v.status != STATUS_RECYCLED}
+        docs = {d.id: d for d in business_documents([v for v in docs.values() if v is not None])}
         fmap = field_map(db, list(docs))
 
     groups: dict[str, dict] = {}
@@ -512,8 +531,21 @@ def bundle_report(db: Session, bundle: Bundle, reqs: dict[str, list[DocRequireme
                 if not ok:
                     missing_all.append(r.required_role)
         anchor_amount = next((a["amount"] for a in g["anchors"] if a["amount"] is not None), None)
-        # 「已结算」按单据类型分桶，与对账的 worst_amount_bucket 同一口径：发票合计与结算单合计
-        # 说的是同一笔钱，把它们相加会凭空造出一个红色差额（齐备的包也被标成金额不符）。
+        # settlement_sum/role 保留旧接口的差异依据，不能把差异最大的单据当作实际结算。
+        def _sum_role(*roles: str) -> float | None:
+            vals = [a["amount"] for a in g["attachments"]
+                    if a["role"] in roles and a["status"] == STATUS_ARCHIVED and a["amount"] is not None]
+            return round(sum(vals), 2) if vals else None
+
+        delivery_amount = _sum_role("出货单", "入库单", "提货单")
+        settled_amount = _sum_role("结算单")
+        invoiced_amount = _sum_role("发票")
+        from backend.services import quantities as qty_service
+
+        contract_quantities = qty_service.summarize(g["anchors"])
+        delivery_quantities = qty_service.summarize([a for a in g["attachments"] if a["role"] in ("出货单", "入库单", "提货单")])
+        settled_quantities = qty_service.summarize([a for a in g["attachments"] if a["role"] == "结算单"])
+        invoiced_quantities = qty_service.summarize([a for a in g["attachments"] if a["role"] == "发票"])
         buckets: dict[str, float] = {}
         for a in g["attachments"]:
             if a["role"] in SETTLE_DOC_TYPES and a["amount"]:
@@ -540,8 +572,12 @@ def bundle_report(db: Session, bundle: Bundle, reqs: dict[str, list[DocRequireme
         groups[gkey]["amount_gap"] = amount_gap
         # 回款/付款视角：凭证只按角色取，缺凭证不进必备单据清单（那是 missing_payment 的活）
         pay_rows = [a for a in g["attachments"] if a["role"] in PAY_DOC_TYPES]
-        pay_sum = round(sum(a["amount"] or 0 for a in pay_rows), 2)
-        due_sum = settle_sum or anchor_amount
+        pay_sum = round(sum(
+            a["signed_amount"] if a.get("signed_amount") is not None else (a["amount"] or 0)
+            for a in pay_rows
+        ), 2)
+        due_sum = settled_amount if settled_amount is not None else anchor_amount
+        due_basis = "settled" if settled_amount is not None else ("contract" if anchor_amount is not None else "")
         if not pay_rows:
             pay_state = "none"
         elif due_sum is None or pay_close(pay_sum, due_sum):
@@ -557,11 +593,18 @@ def bundle_report(db: Session, bundle: Bundle, reqs: dict[str, list[DocRequireme
                            "anchors": g["anchors"], "attachments": g["attachments"],
                            "required": required, "missing": groups[gkey]["missing"],
                            "amount": anchor_amount, "sign_date": sign_date,
+                           "delivery_amount": delivery_amount,
+                           "settled_amount": settled_amount,
+                           "invoiced_amount": invoiced_amount,
+                           "contract_quantities": contract_quantities,
+                           "delivery_quantities": delivery_quantities,
+                           "settled_quantities": settled_quantities,
+                           "invoiced_quantities": invoiced_quantities,
                            "settlement_sum": groups[gkey]["settlement_sum"],
                            "settlement_role": groups[gkey].get("settlement_role", ""),
                            "amount_gap": groups[gkey]["amount_gap"],
                            "pay_docs": pay_rows, "pay_sum": groups[gkey]["pay_sum"],
-                           "due_sum": due_sum, "pay_gap": groups[gkey]["pay_gap"],
+                           "due_sum": due_sum, "due_basis": due_basis, "pay_gap": groups[gkey]["pay_gap"],
                            "pay_state": pay_state})
 
     contract_nos = [g["contract_no"] for g in out_groups if g["contract_no"]]
@@ -591,7 +634,8 @@ def bundle_report(db: Session, bundle: Bundle, reqs: dict[str, list[DocRequireme
         "id": bundle.id, "name": bundle.name, "contract_key": bundle.contract_key,
         "contract_nos": contract_nos, "customer": bundle.customer,
         "our_entity": bundle.our_entity, "direction": bundle.direction,
-        "amount": bundle.amount, "sign_date": bundle.sign_date, "status": bundle.status,
+        "amount": bundle.amount, "sign_date": bundle.sign_date, "term_days": bundle.term_days,
+        "status": bundle.status,
         "note": bundle.note, "source": bundle.source,
         "updated_at": bundle.updated_at.isoformat(timespec="seconds") if bundle.updated_at else None,
         "groups": out_groups, "item_count": len(items), "payment": payment,

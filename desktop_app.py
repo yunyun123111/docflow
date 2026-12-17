@@ -535,8 +535,9 @@ def main(argv: list[str]) -> int:
             return 1
         log(f"本机访问 {url} · 局域网 http://{local_ip()}:{port}")
         if no_window:
-            webbrowser.open(url)
-            log("浏览器模式：Ctrl+C 退出")
+            if "--serve" not in argv:
+                webbrowser.open(url)
+            log("后台服务模式：Ctrl+C 退出" if "--serve" in argv else "浏览器模式：Ctrl+C 退出")
             while server.thread and server.thread.is_alive():
                 time.sleep(1)
             return 0
