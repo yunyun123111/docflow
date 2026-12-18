@@ -392,6 +392,7 @@ onActivated(load)
             <span><i>客户</i>{{ cur.customer || '—' }}</span>
             <span><i>我方主体</i>{{ cur.our_entity || '—' }}</span>
             <span><i>方向</i>{{ dirCn(cur.direction) }}</span>
+            <span><i>业务线</i>{{ cur.business_line || '—' }}</span>
             <span><i>合同金额</i>{{ money(cur.amount) }}</span>
             <span><i>签订日期</i>{{ cur.sign_date || '—' }}</span>
             <span><i>账期</i>{{ cur.term_days ? `${cur.term_days} 天` : '默认' }}</span>

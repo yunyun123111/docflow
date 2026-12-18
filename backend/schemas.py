@@ -261,6 +261,13 @@ class ResolveRequest(BaseModel):
     note: str = ""
 
 
+class MatchConfirmRequest(BaseModel):
+    bundle_id: int | None = None
+    document_ids: list[int] = []
+    archive_contract_no: str = ""
+    note: str = ""
+
+
 class SmartSearchQueryRequest(BaseModel):
     query: str = Field(min_length=1, max_length=500)
     selected_company: str | None = None

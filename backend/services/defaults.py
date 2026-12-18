@@ -107,6 +107,24 @@ DEFAULT_FIELD_DEFINITIONS: list[dict] = [
         "required_when": "none", "extract_mode": "builtin", "extract_pattern": "",
         "validation_rule": {}, "sort_order": 100, "is_builtin": True,
     },
+    {
+        "document_type": "", "name": "装货港", "field_type": "text", "unit": "",
+        "aliases": ["装港", "装货港", "起运港", "发货港"],
+        "required_when": "none", "extract_mode": "label", "extract_pattern": "",
+        "validation_rule": {}, "sort_order": 110, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "卸货港", "field_type": "text", "unit": "",
+        "aliases": ["卸港", "卸货港", "目的港", "到货港"],
+        "required_when": "none", "extract_mode": "label", "extract_pattern": "",
+        "validation_rule": {}, "sort_order": 120, "is_builtin": True,
+    },
+    {
+        "document_type": "", "name": "交货地点", "field_type": "text", "unit": "",
+        "aliases": ["交货地", "交货地点", "目的地"],
+        "required_when": "none", "extract_mode": "label", "extract_pattern": "",
+        "validation_rule": {}, "sort_order": 130, "is_builtin": True,
+    },
 ]
 
 
@@ -181,10 +199,12 @@ def seed_missing(db: Session) -> None:
                 db.add(DocRequirement(contract_role=contract_role, required_role=req_role))
                 added = True
 
-    if db.query(FieldDefinition).count() == 0:
-        for item in DEFAULT_FIELD_DEFINITIONS:
+    have_fields = {(r.document_type, r.name) for r in db.query(FieldDefinition).all()}
+    for item in DEFAULT_FIELD_DEFINITIONS:
+        key = (item.get("document_type", ""), item["name"])
+        if key not in have_fields:
             db.add(FieldDefinition(**item))
-        added = True
+            added = True
 
     if added:
         db.commit()

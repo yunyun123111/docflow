@@ -18,6 +18,9 @@ FIELD_QUANTITY = "数量"
 FIELD_QUANTITY_UNIT = "数量单位"
 FIELD_VESSEL = "船名"
 FIELD_GOODS = "货名"
+FIELD_LOAD_PORT = "装货港"
+FIELD_DISCHARGE_PORT = "卸货港"
+FIELD_DELIVERY_LOCATION = "交货地点"
 
 
 @dataclass
@@ -699,6 +702,13 @@ def extract(filename: str, text: str, db=None, document_type: str = "") -> Extra
     if goods_def and goods_def.get("extract_mode") != "manual":
         put(FIELD_GOODS, _goods_candidates(scoped, (goods_def or {}).get("aliases")))
 
+    # 港口/交货地点保留为可配置的文本字段；默认配置提供常见中文别名，
+    # 业务方也可以在字段配置中补充自己的港口字段。
+    for location_name in (FIELD_LOAD_PORT, FIELD_DISCHARGE_PORT, FIELD_DELIVERY_LOCATION):
+        location_def = def_map.get(location_name)
+        if location_def and location_def.get("extract_mode") != "manual":
+            put(location_name, _custom_candidates(scoped, location_def))
+
     party_ms = _party_matches(scoped)
     parties = [n for n, _ in party_ms]
     party_cands = [Candidate(n, 0.7, "party_label", m.start(), m.end(), "text",
@@ -730,6 +740,7 @@ def extract(filename: str, text: str, db=None, document_type: str = "") -> Extra
         FIELD_COMPANY, FIELD_CONTRACT_NO, FIELD_DATE, FIELD_AMOUNT,
         FIELD_COUNTERPARTY, FIELD_UNIT_PRICE, FIELD_DOC_NO,
         FIELD_QUANTITY, FIELD_QUANTITY_UNIT, FIELD_VESSEL, FIELD_GOODS,
+        FIELD_LOAD_PORT, FIELD_DISCHARGE_PORT, FIELD_DELIVERY_LOCATION,
     }
     for defn in defs:
         fname = defn["name"]

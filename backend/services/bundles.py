@@ -635,6 +635,7 @@ def bundle_report(db: Session, bundle: Bundle, reqs: dict[str, list[DocRequireme
         "contract_nos": contract_nos, "customer": bundle.customer,
         "our_entity": bundle.our_entity, "direction": bundle.direction,
         "amount": bundle.amount, "sign_date": bundle.sign_date, "term_days": bundle.term_days,
+        "business_line": bundle.business_line, "business_line_ledger_id": bundle.business_line_ledger_id,
         "status": bundle.status,
         "note": bundle.note, "source": bundle.source,
         "updated_at": bundle.updated_at.isoformat(timespec="seconds") if bundle.updated_at else None,
@@ -664,7 +665,7 @@ def _latest_open_diff_counts(db: Session) -> dict[str, int]:
 
 
 def list_bundles(db: Session, q: str = "", state: str = "", limit: int = 200,
-                 offset: int = 0) -> dict:
+                 offset: int = 0, business_line: str = "") -> dict:
     reqs = requirements_map(db)
     diff_counts = _latest_open_diff_counts(db)
     cap = max(1, min(limit, 500))
@@ -673,7 +674,7 @@ def list_bundles(db: Session, q: str = "", state: str = "", limit: int = 200,
     if state in ("open", "settled"):
         query = query.filter(Bundle.status == state)
 
-    need_python_filter = bool(q) or state in ("missing", "complete")
+    need_python_filter = bool(q) or bool(business_line) or state in ("missing", "complete")
     if not need_python_filter:
         total = query.count()
         rows = query.offset(off).limit(cap).all()
@@ -697,8 +698,10 @@ def list_bundles(db: Session, q: str = "", state: str = "", limit: int = 200,
             prefetched=(items_map.get(b.id, []), docs_by_id, fmap),
         )
         hay = " ".join([rep["name"], rep["customer"], rep["our_entity"],
-                        " ".join(rep["contract_nos"])]).lower()
+                        rep.get("business_line", ""), " ".join(rep["contract_nos"])]).lower()
         if q_low and q_low not in hay:
+            continue
+        if business_line and business_line.lower() not in (rep.get("business_line") or "").lower():
             continue
         if state == "missing" and rep["complete"]:
             continue

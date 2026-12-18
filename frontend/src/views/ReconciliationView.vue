@@ -27,11 +27,13 @@ const TYPE_LABEL: any = {
   payment_mismatch: '凭证与台账不符',
   amount_mismatch: '金额不符', extra_doc: '文档无台账', date_suspect: '日期可疑',
   seal_missing: '疑似缺章',
-  insufficient_data: '数据不足', not_yet_due: '账期未到',
+  insufficient_data: '数据不足', not_yet_due: '账期未到', content_match_pending: '内容匹配待确认',
+  business_line_conflict: '业务线冲突',
 }
 const MATCH_LABEL: any = {
   contract_no: '编号确证', contract_no_short: '短号兼容',
-  name_amount: '名称+金额猜', none: '无匹配',
+  name_amount: '名称+金额猜', none: '无匹配', contract_link: '已确认编号映射',
+  content_pending: '内容匹配待确认',
 }
 function matchLabel(d: any) {
   const m = d.detail?.match_method
@@ -196,6 +198,7 @@ const evLoading = ref(false)
 const evFileInput = ref<HTMLInputElement>()
 const previewOpen = ref(false)
 const previewId = ref<number | null>(null)
+const evCandidate = ref<any>(null)
 
 async function openEvidence(d: any) {
   evDiff.value = d
@@ -203,6 +206,7 @@ async function openEvidence(d: any) {
   evLoading.value = true
   try {
     ev.value = await http.get(`/reconciliation/diffs/${d.id}/evidence`)
+    evCandidate.value = ev.value?.candidates?.[0] || null
   } finally { evLoading.value = false }
 }
 
@@ -254,6 +258,23 @@ async function recheck(d: any) {
     if (out.evidence?.diff) evDiff.value = out.evidence.diff
     if (out.resolved) ElMessage.success(out.note || '差异已关闭')
     else ElMessage.warning((out.remaining || []).length ? '仍缺 ' + out.remaining.join('、') : '条件还没满足')
+    await selectRun(activeRun.value)
+  } finally { evLoading.value = false }
+}
+
+async function confirmMatch() {
+  if (!evDiff.value || !evCandidate.value) return
+  evLoading.value = true
+  try {
+    const out: any = await http.post('/reconciliation/diffs/' + evDiff.value.id + '/confirm-match', {
+      bundle_id: evCandidate.value.bundle_id,
+      document_ids: evCandidate.value.document_ids || [],
+      archive_contract_no: evCandidate.value.contract_no || '',
+      note: '依据数量、金额、货物、船名、港口等内容特征人工确认',
+    })
+    ev.value = out.evidence
+    evDiff.value = out.evidence?.diff || evDiff.value
+    ElMessage.success('已保存编号映射，后续台账可自动复用')
     await selectRun(activeRun.value)
   } finally { evLoading.value = false }
 }
@@ -415,6 +436,9 @@ onActivated(loadAll)
           <el-table :data="ledgers" size="small" style="margin-top: 10px">
             <el-table-column prop="name" label="名称" show-overflow-tooltip />
             <el-table-column prop="rows" label="合同行" width="70" class-name="col-md" label-class-name="col-md" />
+            <el-table-column label="版本" width="62">
+              <template #default="{ row }"><el-tag v-if="row.is_current" size="small" type="success">当前</el-tag><span v-else class="muted">历史</span></template>
+            </el-table-column>
             <el-table-column label="操作" width="104">
               <template #default="{ row }">
                 <el-button size="small" text type="primary" @click="previewLedger(row)">原表</el-button>
@@ -476,6 +500,9 @@ onActivated(loadAll)
             </el-table-column>
             <el-table-column prop="contract_no" label="合同编号" width="150" />
             <el-table-column prop="customer" label="客户" width="150" show-overflow-tooltip />
+            <el-table-column label="业务线" width="110" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.detail?.business_line || '—' }}</template>
+            </el-table-column>
             <el-table-column prop="expected" label="期望" width="120" />
             <el-table-column prop="actual" label="实际" show-overflow-tooltip />
             <el-table-column label="匹配" width="104" align="center">
@@ -539,12 +566,33 @@ onActivated(loadAll)
         </div>
         <div v-else class="hint muted">这条差异还没有对应的业务包（档案库里找不到该合同的任何单据），先把合同归档即可自动归集。</div>
 
+        <template v-if="evDiff && evDiff.type === 'content_match_pending' && ev.candidates?.length">
+          <div class="sec-head" style="margin-top: 18px">
+            <div class="sec-title">内容匹配候选</div>
+            <div class="sec-link">选择后保存编号对应关系</div>
+          </div>
+          <el-radio-group v-model="evCandidate" class="candidate-list">
+            <el-radio v-for="c in ev.candidates" :key="(c.bundle_id || c.contract_no) + c.score" :label="c" border>
+              <div class="candidate-main">
+                <b>{{ c.contract_no || c.name || '未编号业务包' }}</b>
+                <span class="muted">匹配度 {{ c.score }}% · {{ (c.matched_features || []).join('、') }}</span>
+                <span v-if="c.conflicts?.length" class="gap-bad">冲突：{{ c.conflicts.join('、') }}</span>
+              </div>
+            </el-radio>
+          </el-radio-group>
+          <el-alert v-if="evCandidate?.ambiguous" type="warning" :closable="false" show-icon
+                    title="前两个候选接近，请核对单据原文后再确认" style="margin-bottom: 10px" />
+          <el-button type="primary" :disabled="!evCandidate || evLoading" :loading="evLoading" @click="confirmMatch">
+            确认此业务包并保存映射
+          </el-button>
+        </template>
+
         <div class="sec-head" style="margin-top: 18px">
           <div class="sec-title">已匹配文档</div>
           <div class="sec-link">{{ ev.docs.length }} 份</div>
         </div>
         <div v-if="ev.docs.length" class="ev-docs">
-          <div v-for="d in ev.docs" :key="d.item_id" class="ev-doc" @click="previewId = d.document_id; previewOpen = true">
+          <div v-for="d in ev.docs" :key="d.item_id || d.document_id" class="ev-doc" @click="previewId = d.document_id; previewOpen = true">
             <DocThumb :doc-id="d.document_id" :file-type="d.file_type" :exists="d.file_exists" :size="62" />
             <div class="ev-doc-main">
               <div class="ev-doc-name">{{ d.filename }}</div>
@@ -615,6 +663,9 @@ onActivated(loadAll)
 .ev-doc { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 14px;
   border: 1px solid var(--df-line); background: var(--df-surface); cursor: pointer; transition: box-shadow .14s; }
 .ev-doc:hover { box-shadow: var(--df-shadow-sm); }
+.candidate-list { display: flex; flex-direction: column; align-items: stretch; gap: 8px; margin-bottom: 10px; }
+.candidate-list :deep(.el-radio) { height: auto; width: 100%; margin-right: 0; padding: 10px; }
+.candidate-main { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
 .ev-doc-main { min-width: 0; flex: 1 1 auto; }
 .ev-doc-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ev-miss { display: flex; flex-direction: column; gap: 8px; }
@@ -624,3 +675,4 @@ onActivated(loadAll)
 .gap-bad { color: var(--el-color-danger); }
 .run-time { font-size: 11.5px; margin-top: 2px; }
 </style>
+

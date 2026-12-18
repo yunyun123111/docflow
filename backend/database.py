@@ -212,7 +212,8 @@ LEFT JOIN (
            SUM(COALESCE(settlement_total, 0.0)) AS ledger_settlement_total,
            SUM(COALESCE(received_total, 0.0)) AS ledger_received_total
     FROM ledger_rows
-    WHERE ledger_id = (SELECT MAX(id) FROM ledgers)
+    WHERE ledger_id = COALESCE((SELECT id FROM ledgers WHERE is_current = 1 ORDER BY id DESC LIMIT 1),
+                               (SELECT MAX(id) FROM ledgers))
       AND TRIM(COALESCE(customer, '')) <> ''
     GROUP BY customer_norm
 ) lg ON c.normalized_name = lg.customer_norm;
@@ -242,6 +243,15 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("documents", "parse_warnings", "TEXT NOT NULL DEFAULT '[]'"),
     # 业务包/合同账期（天）：空表示沿用台账或系统默认账期
     ("bundles", "term_days", "INTEGER"),
+    ("ledgers", "is_current", "BOOLEAN NOT NULL DEFAULT 1"),
+    ("ledger_rows", "business_line", "VARCHAR(200) NOT NULL DEFAULT ''"),
+    ("ledger_rows", "features", "JSON"),
+    ("bundles", "business_line", "VARCHAR(200) NOT NULL DEFAULT ''"),
+    ("bundles", "business_line_ledger_id", "INTEGER"),
+    ("bundle_items", "match_method", "VARCHAR(32) NOT NULL DEFAULT ''"),
+    ("bundle_items", "match_score", "FLOAT"),
+    ("bundle_items", "matched_features", "JSON"),
+    ("bundle_items", "match_evidence", "JSON"),
 ]
 
 

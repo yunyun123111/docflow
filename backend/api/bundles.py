@@ -31,8 +31,10 @@ logger = get_logger("api.bundles")
 
 @router.get("")
 def list_bundles(q: str = "", state: str = Query("", pattern="^(|missing|complete|open|settled)$"),
-                 limit: int = 200, offset: int = 0, db: Session = Depends(get_db)):
-    return svc.list_bundles(db, q=q, state=state, limit=limit, offset=offset)
+                 business_line: str = "", limit: int = 200, offset: int = 0,
+                 db: Session = Depends(get_db)):
+    return svc.list_bundles(db, q=q, state=state, business_line=business_line,
+                            limit=limit, offset=offset)
 
 
 @router.post("")

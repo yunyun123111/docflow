@@ -291,6 +291,7 @@ class Ledger(Base):
     name: Mapped[str] = mapped_column(String(255))
     path: Mapped[str] = mapped_column(String(1024))
     sheet_map: Mapped[dict | None] = mapped_column(JSON)     # {"contract":"合同台账",...} 自动探测可覆盖
+    is_current: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     rows: Mapped[list["LedgerRow"]] = relationship(cascade="all, delete-orphan")
 
@@ -308,6 +309,8 @@ class LedgerRow(Base):
     sign_date: Mapped[str] = mapped_column(String(32), default="")
     settlement_total: Mapped[float | None] = mapped_column(Float)
     received_total: Mapped[float | None] = mapped_column(Float)
+    business_line: Mapped[str] = mapped_column(String(200), default="", index=True)
+    features: Mapped[dict | None] = mapped_column(JSON)
     extra: Mapped[dict | None] = mapped_column(JSON)
 
 
@@ -358,6 +361,8 @@ class Bundle(Base):
     amount: Mapped[float | None] = mapped_column(Float)
     sign_date: Mapped[str] = mapped_column(String(32), default="")
     term_days: Mapped[int | None] = mapped_column(Integer)
+    business_line: Mapped[str] = mapped_column(String(200), default="", index=True)
+    business_line_ledger_id: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(16), default="open", index=True)  # open|settled
     note: Mapped[str] = mapped_column(Text, default="")
     source: Mapped[str] = mapped_column(String(12), default="auto")              # auto|manual
@@ -383,10 +388,36 @@ class BundleItem(Base):
     role: Mapped[str] = mapped_column(String(40), default="其他")
     contract_no: Mapped[str] = mapped_column(String(120), default="")
     added_by: Mapped[str] = mapped_column(String(12), default="auto")            # auto|manual
+    match_method: Mapped[str] = mapped_column(String(32), default="")
+    match_score: Mapped[float | None] = mapped_column(Float)
+    matched_features: Mapped[list | None] = mapped_column(JSON)
+    match_evidence: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
     bundle: Mapped[Bundle] = relationship(back_populates="items")
     __table_args__ = (UniqueConstraint("bundle_id", "document_id"),)
+
+
+class ContractLink(Base):
+    """人工确认的台账合同号到档案业务包的稳定映射。"""
+    __tablename__ = "contract_links"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ledger_contract_no: Mapped[str] = mapped_column(String(120), index=True)
+    ledger_contract_key: Mapped[str] = mapped_column(String(120), index=True)
+    archive_contract_no: Mapped[str] = mapped_column(String(120), default="")
+    archive_contract_key: Mapped[str] = mapped_column(String(120), default="", index=True)
+    bundle_id: Mapped[int | None] = mapped_column(ForeignKey("bundles.id", ondelete="SET NULL"), index=True)
+    customer: Mapped[str] = mapped_column(String(200), default="")
+    customer_key: Mapped[str] = mapped_column(String(200), default="", index=True)
+    our_entity: Mapped[str] = mapped_column(String(200), default="")
+    direction: Mapped[str] = mapped_column(String(16), default="")
+    match_method: Mapped[str] = mapped_column(String(32), default="content_features")
+    match_score: Mapped[float | None] = mapped_column(Float)
+    matched_features: Mapped[list | None] = mapped_column(JSON)
+    evidence: Mapped[dict | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+    __table_args__ = (UniqueConstraint("ledger_contract_key", "customer_key", name="uq_contract_link_scope"),)
 
 
 class DocRequirement(Base):

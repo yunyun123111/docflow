@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from backend.config import settings
 from backend.database import get_db
 from backend.models import Category, Ledger, ReconDiff, ReconRun
-from backend.schemas import ReconRunRequest, ResolveRequest
+from backend.schemas import MatchConfirmRequest, ReconRunRequest, ResolveRequest
 from backend.services import reconciliation as svc
 from backend.services.pipeline import pipeline
 from backend.services.reconciliation import sync_scheduler
@@ -40,12 +40,15 @@ async def upload_ledger(name: str = Form(...), file: UploadFile = File(...),
     ledger = svc.save_ledger(db, name, str(target), parsed)
     return {"id": ledger.id, "rows": len(ledger.rows), "sheets": parsed["sheets"],
             "detected_contract_rows": len(parsed["contract"]),
-            "settlement_rows": len(parsed["settlement"]), "payment_rows": len(parsed["payment"])}
+            "settlement_rows": len(parsed["settlement"]), "payment_rows": len(parsed["payment"]),
+            "business_line_rows": sum(1 for r in parsed["contract"] if r.get("business_line")),
+            "feature_rows": sum(1 for r in parsed["contract"] if r.get("features"))}
 
 
 @router.get("/ledgers")
 def ledgers(db: Session = Depends(get_db)):
     return [{"id": l.id, "name": l.name, "rows": len(l.rows),
+             "is_current": bool(l.is_current),
              "created_at": l.created_at.isoformat(timespec="seconds")} for l in db.query(Ledger).all()]
 
 
@@ -172,6 +175,20 @@ def recheck(diff_id: int, db: Session = Depends(get_db)):
     out = svc.recheck_diff(db, d)
     out["evidence"] = svc.diff_evidence(db, d)
     return out
+
+
+@router.post("/diffs/{diff_id}/confirm-match")
+def confirm_match(diff_id: int, req: MatchConfirmRequest, db: Session = Depends(get_db)):
+    d = db.get(ReconDiff, diff_id)
+    if not d:
+        raise HTTPException(404, "差异不存在")
+    try:
+        return svc.confirm_content_match(db, d, bundle_id=req.bundle_id,
+                                        document_ids=req.document_ids,
+                                        archive_contract_no=req.archive_contract_no,
+                                        note=req.note)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @router.get("/runs/{run_id}/export")

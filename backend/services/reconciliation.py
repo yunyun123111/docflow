@@ -28,11 +28,12 @@ from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.models import (
-    Bundle, BundleItem, Document, Ledger, LedgerRow, ReconDiff, ReconRun, STATUS_ARCHIVED,
+    Bundle, BundleItem, ContractLink, Document, Ledger, LedgerRow, ReconDiff, ReconRun, STATUS_ARCHIVED,
 )
 from backend.services import bundles as bundle_service
 from backend.services.fields import (
-    FIELD_AMOUNT, FIELD_CONTRACT_NO, FIELD_COUNTERPARTY, FIELD_DATE,
+    FIELD_AMOUNT, FIELD_CONTRACT_NO, FIELD_COUNTERPARTY, FIELD_DATE, FIELD_GOODS, FIELD_QUANTITY,
+    FIELD_QUANTITY_UNIT, FIELD_VESSEL, FIELD_LOAD_PORT, FIELD_DISCHARGE_PORT, FIELD_DELIVERY_LOCATION,
     _DATE_COMPACT_RE, _DATE_RE, _valid_ymd,
 )
 from backend.utils.logger import get_logger
@@ -65,6 +66,14 @@ HEADER_ALIASES = {
                        "付款金额", "已付款金额", "累计付款", "到账金额", "实收金额", "已收金额"],
     "contract_name": ["合同名称", "项目名称", "标的"],
     "term_days": ["账期", "账期天数", "付款账期", "付款期限", "信用期", "结算账期"],
+    "business_line": ["业务线", "业务线名称", "业务板块", "项目线", "业务归属"],
+    "goods": ["货名", "货物名称", "品名", "物料", "物料品种", "商品名称", "标的物"],
+    "vessel": ["船名", "船舶名称", "船只", "船号"],
+    "quantity": ["数量", "合同数量", "约定数量", "重量", "吨数", "数量/重量"],
+    "quantity_unit": ["数量单位", "计量单位", "单位"],
+    "load_port": ["装货港", "装港", "起运港", "发货港"],
+    "discharge_port": ["卸货港", "卸港", "目的港", "到货港"],
+    "delivery_location": ["交货地点", "交货地", "目的地"],
 }
 
 SHEET_KIND_HINTS = {
@@ -282,20 +291,29 @@ def read_ledger_file(path: str | Path, sheet_map: dict | None = None) -> dict:
         if not kind or kind == "ignore":
             continue
         cols = {k: _find_col([str(h or "") for h in headers], k) for k in HEADER_ALIASES}
-        for raw in rows_iter:
-            if raw is None:
+        for raw_row in rows_iter:
+            if raw_row is None:
                 continue
 
             def cell(key):
                 i = cols.get(key)
-                if i is None or i >= len(raw):
+                if i is None or i >= len(raw_row):
                     return None
-                return raw[i]
+                return raw_row[i]
 
             if kind == "contract":
                 cno = cell("contract_no")
                 if not cno or not norm_no(cno):
                     continue
+                feature_keys = ("goods", "vessel", "quantity", "quantity_unit",
+                                "load_port", "discharge_port", "delivery_location")
+                features = {}
+                for fk in feature_keys:
+                    val = cell(fk)
+                    if val is not None and str(val).strip():
+                        features[fk] = str(val).strip()
+                raw = {str(h or "").strip(): (raw_row[i] if i < len(raw_row) else None)
+                       for i, h in enumerate(headers) if str(h or "").strip()}
                 collected["contract"].append({
                     "contract_no": str(cno).strip(),
                     "customer": str(cell("customer") or "").strip(),
@@ -307,6 +325,9 @@ def read_ledger_file(path: str | Path, sheet_map: dict | None = None) -> dict:
                     "received_total": to_decimal(cell("received_total")),
                     "name": str(cell("contract_name") or "").strip(),
                     "term_days": _to_int(cell("term_days")),
+                    "business_line": str(cell("business_line") or "").strip(),
+                    "features": features,
+                    "raw": raw,
                 })
             else:
                 entry = {
@@ -323,7 +344,8 @@ def read_ledger_file(path: str | Path, sheet_map: dict | None = None) -> dict:
 
 
 def save_ledger(db: Session, name: str, path: str, parsed: dict, sheet_map: dict | None = None) -> Ledger:
-    ledger = Ledger(name=name, path=str(path), sheet_map=sheet_map or parsed["sheets"])
+    db.query(Ledger).update({Ledger.is_current: False})
+    ledger = Ledger(name=name, path=str(path), sheet_map=sheet_map or parsed["sheets"], is_current=True)
     db.add(ledger)
     db.flush()
     settle_by_no: dict[str, float] = {}
@@ -356,9 +378,12 @@ def save_ledger(db: Session, name: str, path: str, parsed: dict, sheet_map: dict
             sign_date=r["sign_date"],
             settlement_total=st if st is not None else r["settlement_total"],
             received_total=pr if pr is not None else r["received_total"],
-            extra={"name": r["name"], "sheet": "contract", "term_days": r.get("term_days") or 0},
+            business_line=r.get("business_line") or "", features=r.get("features") or {},
+            extra={"name": r["name"], "sheet": "contract", "term_days": r.get("term_days") or 0,
+                   "raw": r.get("raw") or {}},
         ))
     db.commit()
+    sync_linked_business_lines(db, ledger)
     return ledger
 
 
@@ -376,6 +401,8 @@ class DocRecord:
     has_seal: bool | None
     variants: set[str] = field(default_factory=set)
     role: str = ""
+    features: dict = field(default_factory=dict)
+    bundle_id: int | None = None
 
 
 @dataclass
@@ -391,6 +418,7 @@ class Matches:
     anchors: list[DocRecord] = field(default_factory=list)
     method: str = "none"        # contract_no | contract_no_short | name_amount | none
     confidence: float = 0.0
+    candidates: list[dict] = field(default_factory=list)
 
     def of_role(self, role: str) -> list[DocRecord]:
         return [d for d in self.all if d.role == role]
@@ -412,6 +440,7 @@ def build_doc_index(db: Session) -> list[DocRecord]:
     from backend.services.duplicates import business_documents
 
     docs = business_documents(db.query(Document).filter(Document.status == STATUS_ARCHIVED).all())
+    bundle_ids = {i.document_id: i.bundle_id for i in db.query(BundleItem).all()}
     out: list[DocRecord] = []
     for d in docs:
         cno = _doc_field(d, FIELD_CONTRACT_NO)
@@ -428,6 +457,17 @@ def build_doc_index(db: Session) -> list[DocRecord]:
             amount=amt,
             doc_date=_doc_field(d, FIELD_DATE), has_seal=d.has_seal,
             variants=contract_variants(cno), role=bundle_service.derive_role(db, d),
+            features={
+                "amount": raw_amt, "goods": _doc_field(d, FIELD_GOODS),
+                "vessel": _doc_field(d, FIELD_VESSEL),
+                "quantity": _doc_field(d, FIELD_QUANTITY),
+                "quantity_unit": _doc_field(d, FIELD_QUANTITY_UNIT),
+                "load_port": _doc_field(d, FIELD_LOAD_PORT),
+                "discharge_port": _doc_field(d, FIELD_DISCHARGE_PORT),
+                "delivery_location": _doc_field(d, FIELD_DELIVERY_LOCATION),
+                "date": _doc_field(d, FIELD_DATE),
+            },
+            bundle_id=bundle_ids.get(d.id),
         )
         out.append(rec)
     return out
@@ -455,7 +495,135 @@ def _split(docs: list[DocRecord]) -> Matches:
     )
 
 
-def match_row(docs: list[DocRecord], row: LedgerRow) -> Matches:
+def contract_link_for_row(db: Session, row: LedgerRow) -> ContractLink | None:
+    key = norm_no(row.contract_no)
+    customer_key = norm_text(row.customer)
+    if not key:
+        return None
+    return (db.query(ContractLink).filter(ContractLink.ledger_contract_key == key,
+                                          ContractLink.customer_key == customer_key)
+            .order_by(ContractLink.id.desc()).first())
+
+
+def sync_linked_business_lines(db: Session, ledger: Ledger) -> None:
+    """新台账成为当前版本后，把已有明确编号/人工映射的业务线同步到业务包。"""
+    for row in ledger.rows:
+        if not row.business_line:
+            continue
+        link = contract_link_for_row(db, row)
+        bundle = db.get(Bundle, link.bundle_id) if link and link.bundle_id else bundle_for_contract(db, row.contract_no)
+        if bundle and not bundle.business_line:
+            bundle.business_line = row.business_line
+            bundle.business_line_ledger_id = ledger.id
+    db.commit()
+
+
+def _quantity_value(value, unit):
+    from backend.services.quantities import normalized
+
+    text = str(value or "").strip()
+    unit = str(unit or "").strip()
+    if not text:
+        return None
+    m = re.search(r"[-+]?\d[\d,，]*(?:\.\d+)?", text)
+    if not m:
+        return None
+    embedded_unit = text[m.end():].strip()
+    return normalized(m.group(0), unit or embedded_unit)
+
+
+def _feature_match(key: str, left, right) -> bool:
+    if key == "amount":
+        return amount_close(to_decimal(left), to_decimal(right))
+    if key == "quantity":
+        a = _quantity_value(left, "")
+        b = _quantity_value(right, "")
+        # When the unit is stored separately, callers pass a (value, unit) pair.
+        if isinstance(left, (tuple, list)):
+            a = _quantity_value(left[0], left[1] if len(left) > 1 else "")
+        if isinstance(right, (tuple, list)):
+            b = _quantity_value(right[0], right[1] if len(right) > 1 else "")
+        return bool(a and b and a[1] == b[1] and abs(a[0] - b[0]) <= max(0.001, a[0] * 0.005))
+    if key == "date":
+        a, b = to_date(left), to_date(right)
+        if not a or not b:
+            return False
+        try:
+            return abs((date.fromisoformat(a) - date.fromisoformat(b)).days) <= 30
+        except ValueError:
+            return False
+    a, b = norm_text(left), norm_text(right)
+    return bool(a and b and (a == b or (len(a) >= 3 and a in b) or (len(b) >= 3 and b in a)))
+
+
+CONTENT_WEIGHTS = {"customer": 20, "amount": 25, "goods": 15, "quantity": 15,
+                   "vessel": 10, "load_port": 4, "discharge_port": 4,
+                   "delivery_location": 2, "date": 5}
+
+
+def content_candidates(docs: list[DocRecord], row: LedgerRow, limit: int = 5) -> list[dict]:
+    """按单据内容找业务包候选；只给人工确认，不静默建立合同号关联。"""
+    grouped: dict[str, list[DocRecord]] = {}
+    for d in docs:
+        key = f"bundle:{d.bundle_id}" if d.bundle_id else f"doc:{d.id}"
+        grouped.setdefault(key, []).append(d)
+    ledger_features = dict(row.features or {})
+    ledger_features.update({"customer": row.customer, "amount": row.amount, "date": row.sign_date})
+    candidates = []
+    for key, group in grouped.items():
+        if any(same_contract(row.contract_no, d.contract_no) for d in group if d.contract_no):
+            continue
+        matched, conflicts, values = [], [], {}
+        compared_weight = matched_weight = 0
+        for feature, weight in CONTENT_WEIGHTS.items():
+            lv = ledger_features.get(feature)
+            if lv is None or not str(lv).strip():
+                continue
+            if feature == "quantity":
+                ledger_value = (lv, ledger_features.get("quantity_unit", ""))
+                present = [(d.features.get("quantity"), d.features.get("quantity_unit", ""))
+                           for d in group if d.features.get("quantity")]
+            elif feature == "customer":
+                ledger_value = lv
+                present = [d.customer for d in group if d.customer]
+            elif feature == "amount":
+                ledger_value = lv
+                present = [d.features.get("amount") for d in group if d.features.get("amount") is not None]
+            elif feature == "date":
+                ledger_value = lv
+                present = [d.features.get("date") for d in group if d.features.get("date")]
+            else:
+                ledger_value = lv
+                present = [d.features.get(feature) for d in group if d.features.get(feature)]
+            if not present:
+                continue
+            compared_weight += weight
+            matched_values = [v for v in present if _feature_match(feature, ledger_value, v)]
+            values[feature] = {"ledger": ledger_value, "documents": present}
+            if matched_values:
+                matched.append(feature)
+                matched_weight += weight
+            else:
+                conflicts.append(feature)
+        score = round(100 * matched_weight / compared_weight) if compared_weight else 0
+        detail_features = {"goods", "quantity", "vessel", "load_port", "discharge_port", "delivery_location"}
+        # 客户+金额+日期只是旧的名称金额兜底，不足以形成内容特征候选；至少要有一项货物/物流特征。
+        if len(matched) < 3 or not (detail_features & set(matched)) or score < 75:
+            continue
+        bundle_id = group[0].bundle_id
+        candidates.append({
+            "bundle_id": bundle_id, "name": next((d.filename for d in group if d.role in bundle_service.CONTRACT_ROLES), group[0].filename),
+            "contract_no": next((d.contract_no for d in group if d.contract_no), ""),
+            "document_ids": [d.id for d in group], "documents": [d.filename for d in group[:5]],
+            "score": score, "matched_features": matched, "conflicts": conflicts, "features": values,
+        })
+    candidates = sorted(candidates, key=lambda x: (x["score"], len(x["matched_features"])), reverse=True)[:limit]
+    if len(candidates) > 1:
+        candidates[0]["ambiguous"] = candidates[1]["score"] >= candidates[0]["score"] - 8
+    return candidates
+
+
+def match_row(docs: list[DocRecord], row: LedgerRow, db: Session | None = None) -> Matches:
     """台账行 → 档案库证据。编号确证优先，其次短号兼容，最后才是 名称互含+金额 的猜测。"""
     key = norm_no(row.contract_no)
     exact = [d for d in docs if key and key in d.variants]
@@ -468,6 +636,20 @@ def match_row(docs: list[DocRecord], row: LedgerRow) -> Matches:
         m = _split(short)
         m.method, m.confidence = "contract_no_short", 0.8
         return m
+    linked = contract_link_for_row(db, row) if db is not None else None
+    if linked:
+        linked_docs = [d for d in docs if
+                       (linked.bundle_id and d.bundle_id == linked.bundle_id) or
+                       (linked.archive_contract_key and same_contract(linked.archive_contract_key, d.contract_no))]
+        if linked_docs:
+            m = _split(linked_docs)
+            m.method, m.confidence = "contract_link", 1.0
+            return m
+    if db is not None:
+        suggestions = content_candidates(docs, row)
+        if suggestions:
+            return Matches(method="content_pending", confidence=suggestions[0]["score"] / 100,
+                           candidates=suggestions)
     named = _match_by_name(docs, row.customer, row.amount)
     m = _split(named)
     m.method, m.confidence = ("name_amount", 0.5) if named else ("none", 0.0)
@@ -511,6 +693,9 @@ class CheckRow:
     direction: str = ""                 # sale | purchase | mixed | ""
     term_days: int = 0                  # 账期（天）：台账列优先，退回配置默认
     due_date: str = ""                  # 付款到期日 = 签订日 + 账期；空=无账期概念
+    business_line: str = ""
+    features: dict = field(default_factory=dict)
+    ledger_row_id: int | None = None
 
 
 SEVERE_REQUIRED = ("发票", "结算单")
@@ -555,6 +740,13 @@ def bundle_for_contract(db: Session, contract_no: str) -> Bundle | None:
         b = db.query(Bundle).filter(Bundle.contract_key == key).first()
         if b:
             return b
+        linked = (db.query(ContractLink).filter(ContractLink.ledger_contract_key == key,
+                                                ContractLink.bundle_id.isnot(None))
+                  .order_by(ContractLink.id.desc()).first())
+        if linked and linked.bundle_id:
+            b = db.get(Bundle, linked.bundle_id)
+            if b:
+                return b
         for item in (db.query(BundleItem).order_by(BundleItem.bundle_id, BundleItem.id).all()):
             if same_contract(key, item.contract_no):
                 return db.get(Bundle, item.bundle_id)
@@ -720,8 +912,32 @@ def _required_diffs(db: Session, run: ReconRun, counts: dict, carried: dict, *, 
 def _check_row(db: Session, run: ReconRun, counts: dict, carried: dict, row: CheckRow,
                m: Matches, reqs: dict, as_of: str = "") -> None:
     """一份业务的全部检查项；台账模式与自对账模式共用，保证口径一致。"""
+    if m.method == "content_pending":
+        top = m.candidates[0] if m.candidates else {}
+        detail = {"ledger_row_id": row.ledger_row_id, "candidates": m.candidates,
+                  "business_line": row.business_line, "features": row.features,
+                  "match_method": m.method, "match_confidence": m.confidence}
+        _emit(db, run, counts, carried, ReconDiff(
+            run_id=run.id, key=diff_key(row.contract_no, "content_match_pending", None),
+            diff_type="content_match_pending", severity="warn", contract_no=row.contract_no,
+            customer=row.customer, expected="人工确认业务包/对方合同编号",
+            actual=f"候选 {top.get('contract_no') or top.get('name') or '—'}，匹配度 {top.get('score', 0)}%",
+            detail=detail))
+        return
     b = bundle_for_contract(db, row.contract_no)
     bundle_id = b.id if b else None
+    if b and row.business_line:
+        if b.business_line and b.business_line != row.business_line:
+            # 当前台账是业务线来源；冲突保留在差异证据中，避免静默覆盖人工已确认结果。
+            _emit(db, run, counts, carried, ReconDiff(
+                run_id=run.id, key=diff_key(row.contract_no, "business_line_conflict", None),
+                diff_type="business_line_conflict", severity="warn", contract_no=row.contract_no,
+                customer=row.customer, expected=b.business_line, actual=row.business_line,
+                detail={"bundle_id": b.id, "ledger_row_id": row.ledger_row_id,
+                        "business_line_ledger_id": b.business_line_ledger_id}))
+        else:
+            b.business_line = row.business_line
+            b.business_line_ledger_id = run.ledger_id
     direction = _norm_direction(row.direction) or (b.direction if b else "")
     prov = {"match_method": m.method, "match_confidence": m.confidence}
     before = sum(counts.values())
@@ -794,7 +1010,8 @@ def _checkrow_from_ledger(r: LedgerRow) -> CheckRow:
                     due_total=r.settlement_total if r.settlement_total and r.settlement_total > 0
                     else r.amount,
                     direction=_norm_direction(r.direction),
-                    term_days=term, due_date=_due_date(r.sign_date, term))
+                    term_days=term, due_date=_due_date(r.sign_date, term),
+                    business_line=r.business_line or "", features=dict(r.features or {}), ledger_row_id=r.id)
 
 
 def _archive_rows(db: Session) -> list[CheckRow]:
@@ -846,6 +1063,21 @@ def run_reconciliation(db: Session, ledger_id: int | None = None,
         q = db.query(Ledger)
         if ledger_id:
             q = q.filter(Ledger.id == ledger_id)
+        else:
+            q = q.filter(Ledger.is_current.is_(True))
+            # 兼容旧库：历史数据迁移前所有记录默认为 current，取最新一份作为当前台账。
+            current_ledgers = q.order_by(Ledger.id.desc()).all()
+            if not current_ledgers:
+                latest = db.query(Ledger).order_by(Ledger.id.desc()).first()
+                if latest:
+                    latest.is_current = True
+                    db.commit()
+                    current_ledgers = [latest]
+            if len(current_ledgers) > 1:
+                latest_id = current_ledgers[0].id
+                db.query(Ledger).filter(Ledger.id != latest_id).update({Ledger.is_current: False})
+                db.commit()
+                q = db.query(Ledger).filter(Ledger.id == latest_id)
         ledgers = q.all()
         if not ledgers:
             raise ValueError("还没有台账，请先上传业务台账 Excel")
@@ -869,8 +1101,11 @@ def run_reconciliation(db: Session, ledger_id: int | None = None,
         known: set[str] = set()
         used: set[int] = set()
         for row in rows:
-            m = match_row(docs, row)
+            ledger_obj = next((r for l in ledgers for r in l.rows if r.id == row.ledger_row_id), None)
+            m = match_row(docs, ledger_obj, db) if ledger_obj is not None else match_row(docs, row, db)
             used |= m.doc_ids
+            if m.candidates:
+                used |= {int(did) for c in m.candidates for did in (c.get("document_ids") or [])}
             known |= contract_variants(row.contract_no)
             _check_row(db, run, counts, carried, row, m, reqs, as_of=as_of)
         ledger_nos = [row.contract_no for row in rows if row.contract_no]
@@ -1057,6 +1292,87 @@ def recheck_diff(db: Session, diff: ReconDiff) -> dict:
             "closed_by": closed_by}
 
 
+def confirm_content_match(db: Session, diff: ReconDiff, *, bundle_id: int | None = None,
+                          document_ids: list[int] | None = None,
+                          archive_contract_no: str = "", note: str = "") -> dict:
+    """保存一次内容匹配的人工确认，后续台账上传/对账按 ContractLink 稳定复用。"""
+    if diff.diff_type != "content_match_pending":
+        raise ValueError("该差异不是待确认的内容匹配")
+    if diff.resolved:
+        return {"ok": True, "resolved": True, "bundle_id": (diff.detail or {}).get("confirmed_bundle_id")}
+    run = run_of(db, diff)
+    if not run or not run.ledger_id:
+        raise ValueError("该差异没有对应的台账期")
+    row = (db.query(LedgerRow).filter(LedgerRow.ledger_id == run.ledger_id,
+                                       LedgerRow.contract_no == diff.contract_no).first())
+    if row is None:
+        rows = db.query(LedgerRow).filter(LedgerRow.ledger_id == run.ledger_id).all()
+        row = next((r for r in rows if same_contract(r.contract_no, diff.contract_no)), None)
+    if row is None:
+        raise ValueError("找不到待确认的台账行")
+    detail = dict(diff.detail or {})
+    candidates = detail.get("candidates") or []
+    requested_ids = {int(x) for x in (document_ids or [])}
+    candidate = next((c for c in candidates if
+                      (bundle_id is not None and c.get("bundle_id") == bundle_id) or
+                      (requested_ids and requested_ids.intersection(int(x) for x in c.get("document_ids", [])))), None)
+    if bundle_id is None and candidates:
+        candidate = candidates[0]
+        bundle_id = candidate.get("bundle_id")
+    bundle = db.get(Bundle, bundle_id) if bundle_id else None
+    if bundle is None:
+        if candidate is None:
+            raise ValueError("请选择有效的业务包或文档候选")
+        bundle = bundle_service.create_bundle(
+            db, name=(candidate.get("contract_no") or row.contract_no) + " · " + (row.customer or ""))
+        bundle_id = bundle.id
+    if candidate is None and candidates:
+        candidate = candidates[0]
+    ids = [int(x) for x in (document_ids or (candidate or {}).get("document_ids") or [])]
+    if ids:
+        existing_ids = {i.document_id for i in db.query(BundleItem).filter(
+            BundleItem.bundle_id == bundle.id, BundleItem.document_id.in_(ids)).all()}
+        missing_ids = [did for did in ids if did not in existing_ids]
+        if missing_ids:
+            bundle_service.add_documents(db, bundle, missing_ids)
+    archive_no = (archive_contract_no or (candidate or {}).get("contract_no") or "").strip()
+    link = (db.query(ContractLink).filter(ContractLink.ledger_contract_key == norm_no(row.contract_no),
+                                           ContractLink.customer_key == norm_text(row.customer)).first())
+    if link is None:
+        link = ContractLink(ledger_contract_no=row.contract_no,
+                            ledger_contract_key=norm_no(row.contract_no),
+                            customer=row.customer or "", customer_key=norm_text(row.customer),
+                            our_entity=row.our_entity or "")
+        db.add(link)
+    link.archive_contract_no = archive_no
+    link.archive_contract_key = norm_no(archive_no)
+    link.bundle_id = bundle.id
+    link.direction = _norm_direction(row.direction)
+    link.match_method = "content_features_manual"
+    link.match_score = (candidate or {}).get("score")
+    link.matched_features = (candidate or {}).get("matched_features") or []
+    link.evidence = {"candidate": candidate or {}, "note": note[:500], "ledger_row_id": row.id}
+    if row.business_line:
+        bundle.business_line = row.business_line
+        bundle.business_line_ledger_id = run.ledger_id
+    for item in db.query(BundleItem).filter(BundleItem.bundle_id == bundle.id).all():
+        if not ids or item.document_id in ids:
+            item.match_method = "content_features_manual"
+            item.match_score = link.match_score
+            item.matched_features = link.matched_features
+            item.match_evidence = link.evidence
+    detail.update({"confirmed_bundle_id": bundle.id, "archive_contract_no": archive_no,
+                   "confirmed_document_ids": ids, "match_method": link.match_method,
+                   "match_score": link.match_score, "matched_features": link.matched_features})
+    diff.detail = detail
+    diff.resolved = True
+    diff.resolution_note = (note or f"已人工确认业务包 #{bundle.id}")[:500]
+    db.commit()
+    recount_run(db, run)
+    return {"ok": True, "resolved": True, "bundle_id": bundle.id,
+            "archive_contract_no": archive_no, "evidence": diff_evidence(db, diff)}
+
+
 def diff_evidence(db: Session, diff: ReconDiff) -> dict:
     """一条差异的依据：所属业务包 + 已匹配文档 + 仍缺项（含上传入口所需信息）。"""
     run = run_of(db, diff)
@@ -1078,6 +1394,19 @@ def diff_evidence(db: Session, diff: ReconDiff) -> dict:
     for row in matched:
         row["is_anchor"] = bundle_service.is_contract_role(row["role"])
     missing = [q for q in (group["required"] if group else []) if not q["ok"]]
+    candidates = detail.get("candidates") or []
+    if diff.diff_type == "content_match_pending" and candidates:
+        index = {d.id: d for d in build_doc_index(db)}
+        seen = {d.get("document_id") for d in matched}
+        for candidate in candidates:
+            for did in candidate.get("document_ids") or []:
+                rec = index.get(int(did))
+                if rec and rec.id not in seen:
+                    matched.append({"document_id": rec.id, "filename": rec.filename,
+                                    "role": rec.role, "amount": rec.amount,
+                                    "doc_date": rec.doc_date, "contract_no": rec.contract_no,
+                                    "match_candidate": True})
+                    seen.add(rec.id)
     role = detail.get("required_role") or ""
     if group is None and role:
         # 没有包上下文时，只能按差异自己记录的缺项类型显示
@@ -1121,6 +1450,8 @@ def diff_evidence(db: Session, diff: ReconDiff) -> dict:
         "group": group,
         "payment": payment,
         "docs": matched,
+        "candidates": candidates,
+        "business_line": detail.get("business_line") or "",
         "missing": missing,
         "still_missing": detail.get("still_missing") or [],
     }
@@ -1138,6 +1469,8 @@ DIFF_TYPE_LABEL = {
     "seal_missing": "合同疑似缺章",
     "insufficient_data": "数据不足，无法判定",
     "not_yet_due": "账期未到",
+    "content_match_pending": "内容匹配待确认",
+    "business_line_conflict": "业务线冲突",
 }
 
 
@@ -1146,10 +1479,11 @@ def export_diffs_csv(db: Session, run_id: int) -> bytes:
     w = csv.writer(buf)
     from backend.utils.spreadsheet import csv_safe_row
 
-    w.writerow(csv_safe_row(["类型", "严重度", "合同编号", "客户", "期望", "实际", "文档ID", "状态", "备注"]))
+    w.writerow(csv_safe_row(["类型", "严重度", "台账合同编号", "客户", "业务线", "匹配方式", "匹配度", "期望", "实际", "文档ID", "状态", "备注"]))
     for d in diffs_query(db, run_id):
+        detail = d.detail or {}
         w.writerow(csv_safe_row([DIFF_TYPE_LABEL.get(d.diff_type, d.diff_type), d.severity, d.contract_no,
-                    d.customer, d.expected, d.actual, d.document_id or "",
+                    d.customer, detail.get("business_line", ""), detail.get("match_method", ""), detail.get("match_score", detail.get("match_confidence", "")), d.expected, d.actual, d.document_id or "",
                     "已处理" if d.resolved else "未处理", d.resolution_note]))
     return buf.getvalue().encode("utf-8-sig")
 
@@ -1162,10 +1496,11 @@ def export_diffs_xlsx(db: Session, run_id: int) -> bytes:
     ws.title = "差异明细"
     from backend.utils.spreadsheet import append_text_safe
 
-    append_text_safe(ws, ["类型", "严重度", "合同编号", "客户", "期望", "实际", "文档ID", "状态", "备注"])
+    append_text_safe(ws, ["类型", "严重度", "台账合同编号", "客户", "业务线", "匹配方式", "匹配度", "期望", "实际", "文档ID", "状态", "备注"])
     for d in diffs_query(db, run_id):
+        detail = d.detail or {}
         append_text_safe(ws, [DIFF_TYPE_LABEL.get(d.diff_type, d.diff_type), d.severity, d.contract_no,
-                   d.customer, d.expected, d.actual, d.document_id or "",
+                   d.customer, detail.get("business_line", ""), detail.get("match_method", ""), detail.get("match_score", detail.get("match_confidence", "")), d.expected, d.actual, d.document_id or "",
                    "已处理" if d.resolved else "未处理", d.resolution_note])
     run = db.get(ReconRun, run_id)
     ws2 = wb.create_sheet("汇总")
