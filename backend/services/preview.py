@@ -136,9 +136,9 @@ def clear_cache() -> int:
 
 def pdf_page_count(path: Path) -> int:
     try:
-        import fitz
+        import pymupdf
 
-        with fitz.open(fs_path(path)) as doc:
+        with pymupdf.open(fs_path(path)) as doc:
             return min(int(doc.page_count), MAX_PAGES_META)
     except Exception as exc:  # noqa: BLE001
         logger.warning("读取 PDF 页数失败（%s）：%s", path.name, exc)
@@ -147,9 +147,9 @@ def pdf_page_count(path: Path) -> int:
 
 def render_pdf_page(path: Path, index: int, *, zoom: float = 1.5, max_width: int = 0) -> bytes:
     """渲染 PDF 某一页为 PNG。zoom 1.5 足够清晰，max_width 用于缩略图。"""
-    import fitz
+    import pymupdf
 
-    with fitz.open(fs_path(path)) as doc:
+    with pymupdf.open(fs_path(path)) as doc:
         if not doc.page_count:
             raise PreviewError("PDF 没有可渲染的页面")
         index = max(0, min(int(index), doc.page_count - 1))
@@ -157,7 +157,7 @@ def render_pdf_page(path: Path, index: int, *, zoom: float = 1.5, max_width: int
         if max_width:
             ratio = min(1.0, max_width / (page.rect.width * zoom or 1))
             zoom = max(0.2, zoom * ratio)
-        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
         return pix.tobytes("png")
 
 

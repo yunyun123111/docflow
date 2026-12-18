@@ -143,14 +143,14 @@ def test_page_at_maps_offsets():
 
 
 def test_pdf_page_starts_line_up_with_text(tmp_base):
-    import fitz
+    import pymupdf
 
     from backend.services.parser import page_at, parse_file
 
     p = Path(tmp_base) / "两页.pdf"
     one = "PAGE ONE ALPHA CONTRACT HEADER LINE"
     two = "PAGE TWO BETA TOTAL AMOUNT 350000.00"
-    with fitz.open() as d:
+    with pymupdf.open() as d:
         for txt in (one, two):
             d.new_page().insert_text((72, 72), txt)
         d.save(p)

@@ -24,11 +24,11 @@ def test_settings_max_upload_and_ocr_max_pages_roundtrip(client, tmp_path, monke
 
 
 def test_pdf_ocr_respects_ocr_max_pages(tmp_base, monkeypatch):
-    import fitz
+    import pymupdf
     from backend.services import parser
 
     pdf_path = Path(tmp_base) / "scan_3pages.pdf"
-    doc = fitz.open()
+    doc = pymupdf.open()
     for _ in range(3):
         doc.new_page()
     doc.save(str(pdf_path))

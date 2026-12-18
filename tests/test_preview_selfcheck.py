@@ -16,9 +16,9 @@ def pdf_doc(client, db):
 
     settings.ensure_dirs()
     path = settings.document_root / "预览样例.pdf"
-    import fitz
+    import pymupdf
 
-    doc = fitz.open()
+    doc = pymupdf.open()
     for n in (1, 2):
         page = doc.new_page()
         page.insert_text((72, 90), f"DocFlow preview sample page {n} HT-2026-0099", fontsize=13)
@@ -129,9 +129,9 @@ def test_preview_rejects_paths_outside_managed_roots(client, db, tmp_base):
 
 
 def _make_pdf(path: Path, text: str) -> Path:
-    import fitz
+    import pymupdf
 
-    doc = fitz.open()
+    doc = pymupdf.open()
     doc.new_page().insert_text((72, 90), text, fontsize=13)
     doc.save(str(path), garbage=3)
     doc.close()

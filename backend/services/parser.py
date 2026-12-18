@@ -69,7 +69,7 @@ def _parse_text(path: Path) -> ParseResult:
 
 
 def _parse_pdf(path: Path) -> ParseResult:
-    import fitz
+    import pymupdf
 
     from backend.config import settings
 
@@ -82,7 +82,7 @@ def _parse_pdf(path: Path) -> ParseResult:
     ocr_unavailable = 0
     low_quality_pages = 0
     max_ocr = max(0, int(settings.OCR_MAX_PAGES))
-    with fitz.open(fs_path(path)) as doc:
+    with pymupdf.open(fs_path(path)) as doc:
         for page in doc:
             page_starts.append(used)
             t = page.get_text("text").strip()
@@ -186,8 +186,8 @@ def OCR_AVAILABLE() -> bool:
 def ocr_page_image(page) -> str:
     from backend.config import settings
     from backend.services.ocr import ocr_pixmap
-    import fitz
+    import pymupdf
 
     scale = max(1.0, float(settings.OCR_DPI) / 72.0)
-    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale))
     return ocr_pixmap(pix)

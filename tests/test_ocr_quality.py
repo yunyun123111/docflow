@@ -110,14 +110,14 @@ def _wait(client, job_id, timeout=20):
 
 
 def test_low_quality_and_truncation_warnings_persist_and_surface(client, db, tmp_base, monkeypatch):
-    import fitz
+    import pymupdf
 
     from backend.config import settings
     from backend.models import Document
     from backend.services import parser
 
     pdf = Path(tmp_base) / "lowq.pdf"
-    with fitz.open() as d:
+    with pymupdf.open() as d:
         for _ in range(3):
             d.new_page()
         d.save(pdf)
@@ -185,13 +185,13 @@ def test_legacy_doc_gives_actionable_error(tmp_base):
 # ---------------- 扫描页静默空文本必须告警 ----------------
 
 def _scanned_pdf(path):
-    import fitz
+    import pymupdf
 
-    with fitz.open() as d:
+    with pymupdf.open() as d:
         pg = d.new_page()
-        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 200, 200))
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 200))
         pix.clear_with(128)
-        pg.insert_image(fitz.Rect(0, 0, 200, 200), pixmap=pix)
+        pg.insert_image(pymupdf.Rect(0, 0, 200, 200), pixmap=pix)
         d.save(path)
 
 

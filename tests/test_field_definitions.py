@@ -192,14 +192,14 @@ def test_missing_required_and_qty_price_conflict_force_review(client, db, tmp_pa
 
 
 def test_reprocess_preserves_manual_and_empty_while_keeping_pdf_page_evidence(client, db, tmp_path, monkeypatch):
-    import fitz
+    import pymupdf
 
     for key in ("INBOX_ROOT", "DOCUMENT_ROOT", "RECYCLE_ROOT", "BACKUP_ROOT", "SAMPLE_ROOT"):
         monkeypatch.setattr(settings, key, str(tmp_path / key))
     settings.ensure_dirs()
 
     pdf = settings.inbox_root / "多页提货单.pdf"
-    doc_pdf = fitz.open()
+    doc_pdf = pymupdf.open()
     p1 = doc_pdf.new_page()
     p1.insert_text((72, 72), "Delivery Note")
     p2 = doc_pdf.new_page()

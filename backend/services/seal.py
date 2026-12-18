@@ -41,11 +41,11 @@ def check(path: Path, file_type: str) -> bool | None:
         if file_type == "image":
             return detect_seal(Path(fs_path(path)).read_bytes())
         if file_type == "pdf":
-            import fitz
+            import pymupdf
 
-            with fitz.open(fs_path(path)) as doc:
+            with pymupdf.open(fs_path(path)) as doc:
                 for page in list(doc)[:3]:
-                    pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5))
+                    pix = page.get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5))
                     if detect_seal(pix.tobytes("png")):
                         return True
             return False
