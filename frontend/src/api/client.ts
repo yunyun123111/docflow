@@ -1,20 +1,31 @@
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
+import { recordDiagnostic } from '../utils/diagnostics'
 
 export const TOKEN_KEY = 'docflow_token'
 
 const http = axios.create({ baseURL: '/api', timeout: 60000 })
 
 http.interceptors.request.use((config) => {
+  ;(config as any).__docflowStartedAt = performance.now()
   const token = localStorage.getItem(TOKEN_KEY)
   if (token) config.headers.Authorization = `Bearer ${token}`
   return config
 })
 
 http.interceptors.response.use(
-  (r) => r.data,
+  (r) => {
+    const config = r.config as any
+    recordDiagnostic({ kind: 'api', name: `${String(config.method || 'GET').toUpperCase()} ${String(config.url || '').split('?')[0]}`,
+      status: r.status, duration_ms: Math.round(performance.now() - Number(config.__docflowStartedAt || performance.now())) })
+    return r.data
+  },
   (error) => {
     const status = error?.response?.status
+    const config = error?.config as any
+    if (config) recordDiagnostic({ kind: 'api', name: `${String(config.method || 'GET').toUpperCase()} ${String(config.url || '').split('?')[0]}`,
+      status, duration_ms: Math.round(performance.now() - Number(config.__docflowStartedAt || performance.now())),
+      message: String(error?.response?.data?.detail || error?.message || '请求失败').slice(0, 240) })
     if (status === 401) {
       localStorage.removeItem(TOKEN_KEY)
       window.dispatchEvent(new CustomEvent('docflow-unauthorized'))

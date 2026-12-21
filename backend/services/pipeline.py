@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import multiprocessing
 import threading
 import time
 from datetime import datetime
@@ -21,7 +22,8 @@ from backend.database import SessionLocal
 
 from backend.config import settings
 from backend.models import (
-    Document, DocumentField, DocumentText, OperationLog, ProcessingJob,
+    Document, DocumentField, DocumentText, OperationLog, ProcessingItem, ProcessingJob,
+    QueueControl, RecognitionRun,
     STATUS_ARCHIVED, STATUS_DUPLICATE, STATUS_FAILED, STATUS_NEED_REVIEW,
     STATUS_PENDING, STATUS_PROCESSING, STATUS_RECYCLED,
 )
@@ -38,6 +40,15 @@ from backend.utils.fs import safe_filename, unique_filename
 from backend.utils.logger import get_logger
 
 logger = get_logger("pipeline")
+_JOB_SETTINGS = (
+    "DOCUMENT_ROOT", "INBOX_ROOT", "RECYCLE_ROOT", "ARCHIVE_TEMPLATE", "RENAME_TEMPLATE",
+    "AUTO_ARCHIVE_THRESHOLD", "REVIEW_THRESHOLD", "W_RULE", "W_FIELD", "W_KEYWORD", "W_AI",
+    "KEEP_ORIGINAL_FILES", "ALLOW_OVERWRITE", "NAMING_LEARN_ENABLED",
+    "NAMING_LEARN_MIN_COVERAGE", "NAMING_MIN_FIELD_CONFIDENCE", "SEAL_DETECT_ENABLED",
+    "OCR_ENABLED", "OCR_MAX_PAGES", "OCR_DPI", "OCR_MIN_SCORE", "OCR_WARN_SCORE",
+    "AI_ENABLED", "AI_BASE_URL", "AI_MODEL", "AI_DISABLE_THINKING", "AI_TIMEOUT",
+    "AI_MAX_RETRIES", "AI_MAX_TEXT_LENGTH", "OUR_COMPANY",
+)
 
 SKIP_SCAN_PREFIXES = (".", "~$", "._")
 TRANSIENT_SUFFIXES = (".part", ".crdownload", ".tmp", ".download")
@@ -71,19 +82,25 @@ def _is_stable(p: Path) -> bool:
 
 class Pipeline:
     def __init__(self) -> None:
-        self._cancel: dict[int, threading.Event] = {}
-        self._threads: dict[int, threading.Thread] = {}
         self._lock = threading.Lock()
+        self._runtime_thread: threading.Thread | None = None
+        self._runtime_stop = threading.Event()
+        self._worker_processes: list[tuple[object, object]] = []
+        self._restart_workers_requested = False
 
     # ---------- 任务入口 ----------
     def has_running(self) -> bool:
-        with self._lock:
-            return any(t.is_alive() for t in self._threads.values())
+        try:
+            with SessionLocal() as db:
+                return db.query(ProcessingJob.id).filter(
+                    ProcessingJob.status.in_(("queued", "running"))
+                ).first() is not None
+        except Exception:  # noqa: BLE001
+            with self._lock:
+                return bool(self._runtime_thread and self._runtime_thread.is_alive())
 
     def start_dir_job(self, db: Session, source_dir: str | None = None, recursive: bool = True,
                       kind: str = "batch") -> ProcessingJob:
-        if self.has_running():
-            raise RuntimeError("已有整理任务在运行，请等待完成或取消")
         src = Path(source_dir).resolve() if source_dir else settings.inbox_root
         recycle = settings.recycle_root.resolve()
         if src == recycle or recycle in src.parents:
@@ -127,87 +144,181 @@ class Pipeline:
                 document_ids: list[int] | None = None) -> ProcessingJob:
         if document_ids is not None and len(document_ids) != len(files):
             raise ValueError("文档与文件数量不符")
-        job = ProcessingJob(source=source, kind=kind, total=len(files), status="running")
+        job = ProcessingJob(source=source, kind=kind, total=len(files),
+                            status="running" if files else "completed",
+                            priority=self._priority(kind),
+                            settings_snapshot={name: getattr(settings, name) for name in _JOB_SETTINGS},
+                            ended_at=None if files else datetime.now())
         db.add(job)
         db.commit()
         db.refresh(job)
-        cancel = threading.Event()
-        with self._lock:
-            self._cancel[job.id] = cancel
-        t = threading.Thread(target=self._run,
-                             args=(job.id, files, cancel, hints or {}, document_ids),
-                             name=f"pipeline-{job.id}", daemon=True)
-        with self._lock:
-            self._threads[job.id] = t
-        t.start()
+        hint_map = hints or {}
+        for i, path in enumerate(files):
+            db.add(ProcessingItem(
+                job_id=job.id, ordinal=i, file_path=str(path),
+                category_hint=hint_map.get(str(path), ""),
+                document_id=document_ids[i] if document_ids else None,
+            ))
+        db.commit()
         return job
 
-    def cancel(self, job_id: int) -> bool:
+    @staticmethod
+    def _priority(kind: str) -> int:
+        return {"batch": 100, "upload": 100, "retry": 100, "reprocess": 100,
+                "email": 50, "watch": 40}.get(kind, 20)
+
+    def start_workers(self) -> None:
+        """启动由父进程监管的持久队列 worker 子进程。"""
         with self._lock:
-            ev = self._cancel.get(job_id)
-        if not ev:
-            return False
-        ev.set()
-        return True
+            if self._runtime_thread and self._runtime_thread.is_alive():
+                return
+            self._runtime_stop.clear()
+            self._restart_workers_requested = False
+            self._runtime_thread = threading.Thread(target=self._supervise_workers,
+                                                    name="queue-supervisor", daemon=True)
+            self._runtime_thread.start()
 
-    # ---------- worker ----------
-    def _run(self, job_id: int, files: list[Path], cancel: threading.Event,
-             hints: dict[str, str], document_ids: list[int] | None = None) -> None:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        workers = max(1, min(settings.MAX_WORKERS, len(files) or 1))
-        try:
-            with ThreadPoolExecutor(max_workers=workers) as ex:
-                futs = {ex.submit(self._one, job_id, p, cancel, hints.get(str(p), ""),
-                                  document_ids[i] if document_ids else None): p
-                        for i, p in enumerate(files)}
-                for fut in as_completed(futs):
-                    if cancel.is_set():
-                        break
-                    try:
-                        fut.result()
-                    except Exception as e:  # noqa: BLE001
-                        logger.exception("worker 异常: %s", e)
-        finally:
-            with SessionLocal() as db:
-                job = db.get(ProcessingJob, job_id)
-                if job:
-                    job.status = "cancelled" if cancel.is_set() else "completed"
-                    job.ended_at = datetime.now()
-                    db.commit()
+    def stop_workers(self, timeout: float = 15.0) -> bool:
+        with self._lock:
+            thread = self._runtime_thread
+            if not thread:
+                return True
+            self._runtime_stop.set()
+            processes = list(self._worker_processes)
+            for _proc, event in processes:
+                event.set()
+        thread.join(timeout=max(0.1, timeout))
+        alive = bool(thread.is_alive())
+        if not alive:
             with self._lock:
-                self._cancel.pop(job_id, None)
-                self._threads.pop(job_id, None)
+                self._runtime_thread = None
+                self._worker_processes.clear()
+        return not alive
 
-    def _one(self, job_id: int, path: Path, cancel: threading.Event, hint: str = "",
-             document_id: int | None = None) -> None:
-        if cancel.is_set():
-            return
+    def restart_workers(self) -> None:
+        """设置变更后在文件边界重启子进程，使新设置生效并保留排队项目。"""
+        should_start = False
+        with self._lock:
+            thread = self._runtime_thread
+            if not thread or not thread.is_alive():
+                should_start = True
+            else:
+                self._restart_workers_requested = True
+                for _proc, event in self._worker_processes:
+                    event.set()
+        if should_start:
+            self.start_workers()
+
+    def _supervise_workers(self) -> None:
+        from backend.services.queue_worker import run_worker
+
+        ctx = multiprocessing.get_context("spawn")
+        local: list[tuple[object, object]] = []
+
+        def spawn(count: int) -> list[tuple[object, object]]:
+            children: list[tuple[object, object]] = []
+            for index in range(count):
+                child_stop = ctx.Event()
+                proc = ctx.Process(target=run_worker, args=(child_stop, f"worker-{index + 1}"),
+                                   name=f"docflow-worker-{index + 1}", daemon=True)
+                proc.start()
+                children.append((proc, child_stop))
+            with self._lock:
+                self._worker_processes = children
+            return children
+
+        local = spawn(max(1, min(4, int(settings.QUEUE_WORKER_PROCESSES))))
+        while not self._runtime_stop.wait(0.25):
+            with self._lock:
+                restarting = self._restart_workers_requested
+            if restarting:
+                for _proc, child_stop in local:
+                    child_stop.set()
+                for proc, _child_stop in local:
+                    proc.join(timeout=0.1)
+                if all(not proc.is_alive() for proc, _child_stop in local):
+                    if self._runtime_stop.is_set():
+                        break
+                    with self._lock:
+                        self._restart_workers_requested = False
+                    local = spawn(max(1, min(4, int(settings.QUEUE_WORKER_PROCESSES))))
+                continue
+            for i, (proc, _child_stop) in enumerate(local):
+                if not proc.is_alive():
+                    proc.join(timeout=0)
+                    if self._runtime_stop.is_set():
+                        continue
+                    logger.warning("worker 子进程退出，正在重启：%s", proc.name)
+                    ev = ctx.Event()
+                    replacement = ctx.Process(target=run_worker, args=(ev, proc.name),
+                                              name=proc.name, daemon=True)
+                    replacement.start()
+                    local[i] = (replacement, ev)
+                    with self._lock:
+                        self._worker_processes = local
+        for proc, child_stop in local:
+            child_stop.set()
+        deadline = time.monotonic() + 15
+        for proc, _child_stop in local:
+            proc.join(timeout=max(0.1, deadline - time.monotonic()))
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=2)
+        with self._lock:
+            self._worker_processes.clear()
+
+    def cancel(self, job_id: int) -> bool:
         with SessionLocal() as db:
-            try:
-                self.process_file(db, path, job_id, category_hint=hint, document_id=document_id)
-            except Exception as e:  # noqa: BLE001
-                logger.exception("处理失败 %s: %s", path, e)
-                db.rollback()
-                db.execute(update(Document).where(
-                    Document.job_id == job_id, Document.status == STATUS_PROCESSING,
-                    Document.current_path == str(path)
-                ).values(status=STATUS_FAILED, error=str(e)[:500]))
-                self._bump(db, job_id, "failed")
+            job = db.get(ProcessingJob, job_id)
+            if not job or job.status not in ("queued", "running", "paused"):
+                return False
+            job.message = "cancel_requested"
+            db.query(ProcessingItem).filter_by(job_id=job_id, status="queued").update(
+                {"status": "cancelled", "ended_at": datetime.now()}, synchronize_session=False)
+            active = db.query(ProcessingItem.id).filter_by(job_id=job_id, status="processing").first()
+            if active:
+                job.status = "running"
+            else:
+                job.status = "cancelled"
+                job.ended_at = datetime.now()
+            db.commit()
+            return True
+
+    def pause(self, job_id: int) -> bool:
+        with SessionLocal() as db:
+            job = db.get(ProcessingJob, job_id)
+            if not job or job.status not in ("queued", "running"):
+                return False
+            job.status = "paused"
+            db.commit()
+            return True
+
+    def resume(self, job_id: int) -> bool:
+        with SessionLocal() as db:
+            job = db.get(ProcessingJob, job_id)
+            if not job or job.status != "paused":
+                return False
+            job.status = "running"
+            job.message = ""
+            db.commit()
+            return True
 
     # ---------- 单文件核心（上传/批量/监控/邮箱共用） ----------
     def process_file(self, db: Session, path: Path, job_id: int | None = None,
-                     category_hint: str = "", document_id: int | None = None) -> Document | None:
+                     category_hint: str = "", document_id: int | None = None,
+                     count_job: bool = True) -> Document | None:
         """单文件全流程；重复内容只记 duplicate 并计数。category_hint 来自邮箱主题路由。"""
         doc = self.register(db, path, job_id, document_id=document_id)
         if doc is None:
-            self._bump(db, job_id, "failed")
+            if count_job:
+                self._bump(db, job_id, "failed")
             return None
         if doc.status == STATUS_DUPLICATE:
             if job_id:
-                self._bump(db, job_id, "duplicate")
+                if count_job:
+                    self._bump(db, job_id, "duplicate")
             return doc
-        return self.recognize(db, doc, job_id, category_hint=category_hint)
+        return self.recognize(db, doc, job_id, category_hint=category_hint, count_job=count_job)
 
     def register(self, db: Session, path: Path, job_id: int | None = None,
                  document_id: int | None = None) -> Document | None:
@@ -269,7 +380,11 @@ class Pipeline:
         return doc
 
     def recognize(self, db: Session, doc: Document, job_id: int | None = None,
-                  category_hint: str = "") -> Document:
+                  category_hint: str = "", count_job: bool = True) -> Document:
+        run_started = time.perf_counter()
+        run = RecognitionRun(document_id=doc.id, document_type=doc.document_type or "未识别")
+        db.add(run)
+        db.commit()
         doc.status = STATUS_PROCESSING
         db.commit()
         path = Path(doc.current_path or doc.original_path)
@@ -278,8 +393,14 @@ class Pipeline:
         except Exception as e:  # noqa: BLE001
             doc.status = STATUS_FAILED
             doc.error = f"parse: {e}"
+            run.status = STATUS_FAILED
+            run.duration_ms = int((time.perf_counter() - run_started) * 1000)
+            run.ended_at = datetime.now()
+            run.ocr_attempted = bool(settings.OCR_ENABLED and doc.file_type in ("pdf", "image"))
+            run.ocr_failed = run.ocr_attempted
             db.commit()
-            self._bump(db, job_id, "failed")
+            if count_job:
+                self._bump(db, job_id, "failed")
             return doc
 
         from backend.models import space_cjk
@@ -346,14 +467,33 @@ class Pipeline:
                 doc.suggested_category_id = hint_cat.id
                 cls.category_id = hint_cat.id
                 cls.category_path = hint_cat.path
+        candidate_values = {name: str(value) for name, (value, _conf) in extracted.values.items()}
+        candidate_values.update({name: str(value) for name, (value, _conf) in cls.ai_fields.items()
+                                 if name not in candidate_values})
+        ocr_markers = ("OCR", "扫描识别")
+        run.ocr_used = bool(parsed.ocr_used)
+        run.ocr_attempted = bool(parsed.ocr_used or (settings.OCR_ENABLED and doc.file_type in ("pdf", "image")
+                                  and any(any(mark in warning for mark in ocr_markers)
+                                          for warning in parsed.warnings)))
+        run.ocr_failed = bool(run.ocr_attempted and parsed.needs_review)
+        run.predicted_type = doc.document_type or ""
+        run.predicted_category_id = doc.suggested_category_id
+        run.candidate_values = candidate_values
         threshold = settings.REVIEW_THRESHOLD if hint_cat else settings.AUTO_ARCHIVE_THRESHOLD
         if not parsed.needs_review and not field_issues and cls.confidence >= threshold:
             self.archive_auto(db, doc, cls)
-            self._bump(db, job_id, "archived")
+            if count_job:
+                self._bump(db, job_id, "archived")
         else:
             doc.status = STATUS_NEED_REVIEW
             db.commit()
-            self._bump(db, job_id, "need_review")
+            if count_job:
+                self._bump(db, job_id, "need_review")
+        run.document_type = doc.document_type or "未识别"
+        run.status = doc.status
+        run.duration_ms = int((time.perf_counter() - run_started) * 1000)
+        run.ended_at = datetime.now()
+        db.commit()
         return doc
 
     def archive_auto(self, db: Session, doc: Document, cls) -> None:

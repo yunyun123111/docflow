@@ -205,7 +205,7 @@ def test_selfcheck_reports_and_repairs(client):
     assert status["level"] in ("ok", "info", "warn", "error")
     assert isinstance(status["issues"], list)
 
-    for action in ("dirs", "fts", "preview_cache", "requeue", "purge_recycle"):
+    for action in ("dirs", "fts", "preview_cache", "requeue", "purge_recycle", "vacuum"):
         r = client.post(f"/api/system/repair/{action}")
         assert r.status_code == 200, (action, r.text)
         assert r.json()["ok"], action

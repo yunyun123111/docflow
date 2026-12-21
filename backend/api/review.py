@@ -151,6 +151,9 @@ def _approve_one(db: Session, doc: Document, category_id: int | None, doc_type: 
         record_correction(db, doc, old_cat, category_id)
     if doc_type:
         doc.document_type = doc_type
+    from backend.services.recognition_metrics import record_confirmation
+
+    record_confirmation(db, doc)
     plan, choice = _review_plan(db, doc, category_id, doc_type, base_name, rename_template_id)
     new_name = plan["preview"]
     category_path = plan["category_path"]

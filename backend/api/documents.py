@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -205,24 +207,24 @@ def export_table(
         file_type=file_type, q=q, date_from=date_from, date_to=date_to,
         field_name=field_name, field_value=field_value,
     )
-    rows = query.order_by(Document.id.desc()).limit(5000).all()
     cats = {c.id: c.path for c in db.query(Category).all()}
     defs = field_defs.effective_definitions(db, document_type or "")
     field_cols: list[str] = [d["name"] for d in defs]
-    for d in rows:
-        for f in d.fields:
-            if f.name not in field_cols:
-                field_cols.append(f.name)
+    ids = query.with_entities(Document.id).subquery()
+    extra_fields = (db.query(DocumentField.name).filter(DocumentField.document_id.in_(select(ids.c.id)))
+                    .distinct().order_by(DocumentField.name).all())
+    for (name,) in extra_fields:
+        if name not in field_cols:
+            field_cols.append(name)
 
     headers = ["ID", "文件名", "单据类型", "状态", "归档分类", *field_cols, "折算数量", "折算单位"]
-    table_rows: list[list[str]] = []
-    for d in rows:
+    def table_row(d: Document) -> list[str]:
         fmap = {f.name: f.value for f in d.fields}
         cat_id = d.archived_category_id or d.suggested_category_id
         norm = None
         if fmap.get("数量"):
             norm = quantities.normalized(fmap["数量"], fmap.get("数量单位", ""))
-        table_rows.append([
+        return [
             str(d.id),
             d.current_filename or d.original_filename,
             d.document_type,
@@ -231,31 +233,52 @@ def export_table(
             *[fmap.get(col, "") for col in field_cols],
             quantities.format_number(norm[0]) if norm else "",
             norm[1] if norm else "",
-        ])
+        ]
+
+    from sqlalchemy.orm import selectinload
+
+    rows = query.options(selectinload(Document.fields)).order_by(Document.id.desc()).limit(5000).yield_per(100)
 
     if fmt == "xlsx":
         from openpyxl import Workbook
 
-        wb = Workbook()
-        ws = wb.active
+        wb = Workbook(write_only=True)
+        ws = wb.create_sheet()
         ws.title = "文档字段明细"
         append_text_safe(ws, headers)
-        for r in table_rows:
-            append_text_safe(ws, r)
-        buf = io.BytesIO()
-        wb.save(buf)
-        return Response(
-            content=buf.getvalue(),
+        for d in rows:
+            append_text_safe(ws, table_row(d))
+        fd, name = tempfile.mkstemp(prefix="documents-fields-", suffix=".xlsx", dir=settings.temp_dir)
+        os.close(fd)
+        export_path = Path(name)
+        wb.save(export_path)
+
+        def xlsx_stream():
+            try:
+                with export_path.open("rb") as f:
+                    while chunk := f.read(CHUNK):
+                        yield chunk
+            finally:
+                export_path.unlink(missing_ok=True)
+
+        return StreamingResponse(
+            xlsx_stream(),
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={"Content-Disposition": "attachment; filename=\"documents_fields.xlsx\""},
         )
 
-    sbuf = io.StringIO()
-    writer = csv.writer(sbuf)
-    writer.writerow(headers)
-    writer.writerows(csv_safe_row(r) for r in table_rows)
-    return Response(
-        content=("\ufeff" + sbuf.getvalue()).encode("utf-8"),
+    def csv_stream():
+        yield "\ufeff".encode("utf-8")
+        for row in [headers]:
+            buffer = io.StringIO(newline="")
+            csv.writer(buffer).writerow(csv_safe_row(row))
+            yield buffer.getvalue().encode("utf-8")
+        for d in rows:
+            buffer = io.StringIO(newline="")
+            csv.writer(buffer).writerow(csv_safe_row(table_row(d)))
+            yield buffer.getvalue().encode("utf-8")
+    return StreamingResponse(
+        csv_stream(),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": "attachment; filename=\"documents_fields.csv\""},
     )
@@ -404,6 +427,10 @@ def patch_document(doc_id: int, req: DocumentPatchRequest, db: Session = Depends
                                  source="manual", confidence=1.0))
     if req.filename:
         pipeline.rename(db, doc, req.filename)
+    if fields_changed or req.document_type is not None or req.suggested_category_id is not None:
+        from backend.services.recognition_metrics import record_confirmation
+
+        record_confirmation(db, doc)
     db.commit()
     if fields_changed or req.document_type is not None or req.suggested_category_id is not None:
         if fields_changed and not req.filename:

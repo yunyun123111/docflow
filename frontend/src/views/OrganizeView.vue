@@ -160,7 +160,7 @@ async function pollJob() {
   const task = tracked ? await http.get(`/processing/jobs/${tracked}`)
     : await http.get('/processing/jobs/current') || (await http.get('/processing/jobs', { params: { limit: 1 } }))[0]
   if (seq !== pollSeq || !task) return
-  const running = task.status === 'running'
+  const running = ['running', 'queued', 'paused'].includes(task.status)
   const changed = task.id !== resultJobId.value
   if (!changed && !running && !tracked && results.value.length) return
   if (changed) {
@@ -202,6 +202,13 @@ async function start() {
 async function cancel() {
   if (!job.value) return
   await http.post(`/processing/jobs/${job.value.id}/cancel`)
+  await pollJob()
+}
+
+async function pauseOrResume() {
+  if (!job.value) return
+  const action = job.value.status === 'paused' ? 'resume' : 'pause'
+  await http.post(`/processing/jobs/${job.value.id}/${action}`)
   await pollJob()
 }
 
@@ -302,7 +309,10 @@ onBeforeUnmount(stopPolling)
           <el-alert v-if="job" :closable="false" type="primary">
             <div class="row-between">
               <span>任务 #{{ job.id }}（{{ job.kind }}）· {{ job.status }}</span>
-              <el-button size="small" text @click="cancel">取消</el-button>
+              <div class="row">
+                <el-button size="small" text @click="pauseOrResume">{{ job.status === 'paused' ? '继续' : '暂停' }}</el-button>
+                <el-button size="small" text @click="cancel">取消</el-button>
+              </div>
             </div>
             <el-progress :percentage="percent" :indeterminate="job.status === 'running' && !job.total" />
             <div class="row job-stat">

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.database import get_db
-from backend.models import ProcessingJob
+from backend.models import ProcessingItem, ProcessingJob
 from backend.schemas import DryRunConfirmItem, DryRunConfirmRequest, ProcessRequest
 from backend.services import dry_run
 from backend.services.pipeline import pipeline
@@ -22,6 +22,7 @@ ALLOWED_ROOTS_NOTE = "source_dir 允许任意本机目录（本地工具定位�
 
 def _job_out(j: ProcessingJob) -> dict:
     return {"id": j.id, "source": j.source, "kind": j.kind, "status": j.status,
+            "priority": j.priority,
             "total": j.total, "processed": j.processed, "archived": j.archived,
             "need_review": j.need_review, "duplicate": j.duplicate, "failed": j.failed,
             "message": j.message,
@@ -76,7 +77,7 @@ def undo_job_batch(job_id: int, db: Session = Depends(get_db)):
 
 @router.get("/jobs/current")
 def current_job(db: Session = Depends(get_db)):
-    j = db.query(ProcessingJob).filter(ProcessingJob.status == "running") \
+    j = db.query(ProcessingJob).filter(ProcessingJob.status.in_(("running", "paused", "queued"))) \
         .order_by(ProcessingJob.id.desc()).first()
     return _job_out(j) if j else None
 
@@ -113,6 +114,31 @@ def cancel_job(job_id: int):
     if not ok:
         raise HTTPException(404, "任务不在运行中")
     return {"ok": True}
+
+
+@router.post("/jobs/{job_id}/pause")
+def pause_job(job_id: int):
+    if not pipeline.pause(job_id):
+        raise HTTPException(409, "任务当前不能暂停")
+    return {"ok": True, "status": "paused"}
+
+
+@router.post("/jobs/{job_id}/resume")
+def resume_job(job_id: int):
+    if not pipeline.resume(job_id):
+        raise HTTPException(409, "任务当前不能继续")
+    return {"ok": True, "status": "running"}
+
+
+@router.get("/jobs/{job_id}/queue")
+def job_queue(job_id: int, db: Session = Depends(get_db)):
+    if not db.get(ProcessingJob, job_id):
+        raise HTTPException(404, "任务不存在")
+    rows = (db.query(ProcessingItem).filter_by(job_id=job_id)
+            .order_by(ProcessingItem.ordinal).limit(500).all())
+    return [{"id": item.id, "ordinal": item.ordinal, "file": Path(item.file_path).name,
+             "status": item.status, "attempts": item.attempts, "error": item.error}
+            for item in rows]
 
 
 @router.post("/retry-failed")

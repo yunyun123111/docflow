@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.models import (
-    Category, ClassifyRule, ConfigSnapshot, Document, DocumentField, DocumentSample,
+    Category, ClassifyRule, ConfigSnapshot, Document, DocumentField, DocumentSample, RecognitionRun,
     DocumentText, FieldDefinition, LearnCorrection, NamingPattern, OperationLog,
     RecognitionTemplate, STATUS_ARCHIVED, STATUS_DUPLICATE, STATUS_RECYCLED,
 )
@@ -278,6 +278,29 @@ def quality_metrics(db: Session) -> dict:
         if d.id in undone_ids:
             row["undo_count"] += 1
 
+    run_stats: dict[str, dict] = defaultdict(lambda: {
+        "recognition_runs": 0, "recognition_failures": 0, "ocr_attempted": 0,
+        "ocr_failures": 0, "duration_ms_total": 0, "human_confirmed": 0,
+        "human_corrected": 0,
+    })
+    runs = (db.query(RecognitionRun).join(Document, Document.id == RecognitionRun.document_id)
+            .filter(Document.status.notin_((STATUS_RECYCLED, STATUS_DUPLICATE))).all())
+    for run in runs:
+        dtype = run.document_type or "未识别"
+        row = run_stats[dtype]
+        row["recognition_runs"] += 1
+        row["recognition_failures"] += int(run.status == "failed")
+        row["ocr_attempted"] += int(bool(run.ocr_attempted))
+        row["ocr_failures"] += int(bool(run.ocr_failed))
+        row["duration_ms_total"] += int(run.duration_ms or 0)
+        row["human_confirmed"] += int(bool(run.human_confirmed))
+        row["human_corrected"] += int(bool(run.human_confirmed and run.corrected))
+        stats.setdefault(dtype, {
+            "document_type": dtype, "doc_count": 0, "auto_archived_total": 0,
+            "auto_archived_errors": 0, "category_corrections": 0,
+            "field_corrections": 0, "undo_count": 0,
+        })
+
     items: list[dict] = []
     sum_auto_total = sum_auto_err = sum_fields_total = sum_fields_manual = sum_manual = 0
     for dtype, row in stats.items():
@@ -297,6 +320,27 @@ def quality_metrics(db: Session) -> dict:
             "key_fields_correct": fcorrect,
             "key_field_accuracy": round(fcorrect / ftot, 4) if ftot else None,
             "manual_correction_count": manual_total,
+            "recognition_runs": run_stats[dtype]["recognition_runs"],
+            "recognition_failures": run_stats[dtype]["recognition_failures"],
+            "recognition_failure_rate": round(run_stats[dtype]["recognition_failures"] /
+                                                   run_stats[dtype]["recognition_runs"], 4)
+                                          if run_stats[dtype]["recognition_runs"] else 0.0,
+            "ocr_attempted": run_stats[dtype]["ocr_attempted"],
+            "ocr_failures": run_stats[dtype]["ocr_failures"],
+            "ocr_failure_rate": round(run_stats[dtype]["ocr_failures"] /
+                                          run_stats[dtype]["ocr_attempted"], 4)
+                                 if run_stats[dtype]["ocr_attempted"] else 0.0,
+            "avg_duration_ms": round(run_stats[dtype]["duration_ms_total"] /
+                                        run_stats[dtype]["recognition_runs"])
+                                 if run_stats[dtype]["recognition_runs"] else 0,
+            "human_confirmed": run_stats[dtype]["human_confirmed"],
+            "human_corrected": run_stats[dtype]["human_corrected"],
+            "human_confirmed_accuracy": round(1 - run_stats[dtype]["human_corrected"] /
+                                                   run_stats[dtype]["human_confirmed"], 4)
+                                          if run_stats[dtype]["human_confirmed"] else None,
+            "manual_correction_rate": round(run_stats[dtype]["human_corrected"] /
+                                                run_stats[dtype]["recognition_runs"], 4)
+                                       if run_stats[dtype]["recognition_runs"] else 0.0,
         })
         sum_auto_total += auto_tot
         sum_auto_err += auto_err
@@ -316,6 +360,20 @@ def quality_metrics(db: Session) -> dict:
             "key_fields_correct": sum_fields_correct,
             "key_field_accuracy": round(sum_fields_correct / sum_fields_total, 4) if sum_fields_total else None,
             "manual_correction_count": sum_manual,
+            "recognition_runs": len(runs),
+            "recognition_failures": sum(v["recognition_failures"] for v in run_stats.values()),
+            "ocr_attempted": sum(v["ocr_attempted"] for v in run_stats.values()),
+            "ocr_failures": sum(v["ocr_failures"] for v in run_stats.values()),
+            "human_confirmed": sum(v["human_confirmed"] for v in run_stats.values()),
+            "human_corrected": sum(v["human_corrected"] for v in run_stats.values()),
+            "avg_duration_ms": round(sum(v["duration_ms_total"] for v in run_stats.values()) / len(runs))
+                                 if runs else 0,
+            "ocr_failure_rate": round(sum(v["ocr_failures"] for v in run_stats.values()) /
+                                          sum(v["ocr_attempted"] for v in run_stats.values()), 4)
+                                 if sum(v["ocr_attempted"] for v in run_stats.values()) else 0.0,
+            "human_confirmed_accuracy": round(1 - sum(v["human_corrected"] for v in run_stats.values()) /
+                                                   sum(v["human_confirmed"] for v in run_stats.values()), 4)
+                                          if sum(v["human_confirmed"] for v in run_stats.values()) else None,
         },
         "by_type": items,
     }

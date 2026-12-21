@@ -84,13 +84,18 @@ def _clean_docs(db, initialized_db):
     from backend.models import (
         Bundle, BundleItem, Company, ConfigSnapshot, DocRequirement, Document, DocumentField, DocumentSample,
         DocumentText, FieldDefinition, Ledger, LedgerRow, LearnCorrection, NamingPattern, OperationLog,
-        ProcessingJob, RecycleItem, ReconDiff, ReconRun, RecognitionTemplate, WorkspaceTodoState,
+        ProcessingItem, ProcessingJob, QueueControl, RecognitionRun, RecycleItem, ReconDiff, ReconRun,
+        RecognitionTemplate, WorkspaceTodoState,
     )
 
-    for m in (WorkspaceTodoState, BundleItem, Bundle, Company, ConfigSnapshot, ReconDiff, ReconRun, DocumentField, DocumentText, Document,
-              OperationLog, ProcessingJob, RecycleItem, LedgerRow, Ledger, LearnCorrection,
+    for m in (WorkspaceTodoState, BundleItem, Bundle, Company, ConfigSnapshot, ReconDiff, ReconRun,
+              RecognitionRun, DocumentField, DocumentText, Document, ProcessingItem, OperationLog,
+              ProcessingJob, RecycleItem, LedgerRow, Ledger, LearnCorrection,
               DocumentSample, RecognitionTemplate, NamingPattern, DocRequirement, FieldDefinition):
         db.query(m).delete()
+    control = db.get(QueueControl, 1)
+    if control:
+        control.maintenance_hold = False
     db.commit()
     # 必备清单是用例的输入，改过就要还原：删掉后由 seed_missing 幂等补回默认值
     from backend.services.defaults import seed_missing

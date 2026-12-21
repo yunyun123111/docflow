@@ -190,7 +190,9 @@ class ProcessingJob(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     source: Mapped[str] = mapped_column(String(512), default="")
     kind: Mapped[str] = mapped_column(String(20), default="batch")           # batch | upload | watch | email
-    status: Mapped[str] = mapped_column(String(16), default="running")       # running | completed | cancelled | failed | interrupted
+    status: Mapped[str] = mapped_column(String(16), default="running")       # queued | running | paused | completed | cancelled | failed | interrupted
+    priority: Mapped[int] = mapped_column(Integer, default=20, index=True)
+    settings_snapshot: Mapped[dict | None] = mapped_column(JSON)
     total: Mapped[int] = mapped_column(Integer, default=0)
     processed: Mapped[int] = mapped_column(Integer, default=0)
     archived: Mapped[int] = mapped_column(Integer, default=0)
@@ -199,6 +201,55 @@ class ProcessingJob(Base):
     failed: Mapped[int] = mapped_column(Integer, default=0)
     message: Mapped[str] = mapped_column(Text, default="")
     started_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class ProcessingItem(Base):
+    """SQLite 持久队列中的单文件任务；被领取的项目可在进程退出后重新入队。"""
+    __tablename__ = "processing_items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("processing_jobs.id", ondelete="CASCADE"), index=True)
+    ordinal: Mapped[int] = mapped_column(Integer, default=0)
+    file_path: Mapped[str] = mapped_column(String(2048))
+    category_hint: Mapped[str] = mapped_column(String(200), default="")
+    document_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)  # queued | processing | completed | failed | cancelled
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    worker_id: Mapped[str] = mapped_column(String(80), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now, index=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+    __table_args__ = (UniqueConstraint("job_id", "ordinal"),)
+
+
+class QueueControl(Base):
+    """跨 worker 的队列维护闸门，VACUUM 时阻止新文件被领取。"""
+    __tablename__ = "queue_control"
+    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    maintenance_hold: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class RecognitionRun(Base):
+    """每次识别的候选值、耗时與人工确认差异，供可复核质量指标使用。"""
+    __tablename__ = "recognition_runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    document_type: Mapped[str] = mapped_column(String(200), default="未识别", index=True)
+    predicted_type: Mapped[str] = mapped_column(String(200), default="")
+    predicted_category_id: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16), default="running")  # running | archived | need_review | failed
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    ocr_used: Mapped[bool] = mapped_column(Boolean, default=False)
+    ocr_attempted: Mapped[bool] = mapped_column(Boolean, default=False)
+    ocr_failed: Mapped[bool] = mapped_column(Boolean, default=False)
+    candidate_values: Mapped[dict | None] = mapped_column(JSON)
+    corrections: Mapped[dict | None] = mapped_column(JSON)
+    human_confirmed: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    corrected: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now, index=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 

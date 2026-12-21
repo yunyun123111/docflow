@@ -25,6 +25,7 @@ def _out() -> dict:
         "keep_original_files": settings.KEEP_ORIGINAL_FILES,
         "recycle_retention_days": settings.RECYCLE_RETENTION_DAYS,
         "max_workers": settings.MAX_WORKERS,
+        "queue_worker_processes": settings.QUEUE_WORKER_PROCESSES,
         "host": settings.HOST,
         "access_password_set": bool(settings.ACCESS_PASSWORD),
         "max_upload_mb": settings.MAX_UPLOAD_MB,
@@ -71,7 +72,8 @@ def update(req: SettingsIn):
         "w_rule": "W_RULE", "w_field": "W_FIELD", "w_keyword": "W_KEYWORD", "w_ai": "W_AI",
         "allow_overwrite": "ALLOW_OVERWRITE", "keep_original_files": "KEEP_ORIGINAL_FILES",
         "recycle_retention_days": "RECYCLE_RETENTION_DAYS",
-        "max_workers": "MAX_WORKERS", "max_upload_mb": "MAX_UPLOAD_MB",
+        "max_workers": "MAX_WORKERS", "queue_worker_processes": "QUEUE_WORKER_PROCESSES",
+        "max_upload_mb": "MAX_UPLOAD_MB",
         "host": "HOST", "access_password": "ACCESS_PASSWORD",
         "ocr_enabled": "OCR_ENABLED", "ocr_max_pages": "OCR_MAX_PAGES",
         "ai_enabled": "AI_ENABLED", "ai_base_url": "AI_BASE_URL", "ai_api_key": "AI_API_KEY",
@@ -105,6 +107,10 @@ def update(req: SettingsIn):
         kwargs["WATCH_DIRS"] = json.dumps(data["watch_dirs"], ensure_ascii=False)
     old_pwd = settings.ACCESS_PASSWORD
     settings.update(**kwargs)
+    if kwargs:
+        from backend.services.pipeline import pipeline
+
+        pipeline.restart_workers()
     if "ACCESS_PASSWORD" in kwargs and settings.ACCESS_PASSWORD != old_pwd:
         from backend.security import revoke_all
 

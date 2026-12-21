@@ -100,7 +100,7 @@ def components(db: Session = Depends(get_db)):
 
     from backend.models import ProcessingJob
 
-    job = (db.query(ProcessingJob).filter(ProcessingJob.status == "running")
+    job = (db.query(ProcessingJob).filter(ProcessingJob.status.in_(("queued", "running", "paused")))
            .order_by(ProcessingJob.id.desc()).first())
     return {
         "watcher": watcher.get_status(),

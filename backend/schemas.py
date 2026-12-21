@@ -156,6 +156,7 @@ class SettingsIn(BaseModel):
     keep_original_files: bool | None = None
     recycle_retention_days: int | None = None
     max_workers: int | None = None
+    queue_worker_processes: int | None = Field(default=None, ge=1, le=4)
     max_upload_mb: int | None = None
     ocr_enabled: bool | None = None
     ocr_max_pages: int | None = None

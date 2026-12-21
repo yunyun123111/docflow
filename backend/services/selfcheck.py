@@ -52,11 +52,31 @@ def _check_disk() -> dict:
     try:
         free = shutil.disk_usage(str(settings.document_root)).free
         gb = free / 2**30
-        level = OK if gb > 2 else (WARN if gb > 0.5 else ERR)
+        warning_gb = max(2, int(settings.DATA_WARN_FREE_GB))
+        level = OK if gb > warning_gb else (WARN if gb > 0.5 else ERR)
         return {"key": "disk", "label": "磁盘剩余空间", "level": level,
                 "message": f"归档盘剩余 {gb:.1f} GB", "detail": str(settings.document_root), "fix": None}
     except OSError as e:
         return {"key": "disk", "label": "磁盘剩余空间", "level": INFO, "message": str(e)[:100], "detail": "", "fix": None}
+
+
+def _check_db_capacity() -> dict:
+    from backend.services.database_maintenance import capacity
+
+    info = capacity()
+    if not info["path"]:
+        return {"key": "db_capacity", "label": "数据库容量", "level": INFO,
+                "message": "当前数据库不是文件型 SQLite", "detail": "", "fix": None}
+    total_mb = (info["database_bytes"] + info["wal_bytes"]) / 2**20
+    ratio = info["fragmentation_ratio"]
+    size_limit = max(64, int(settings.DB_WARN_SIZE_MB))
+    warning = total_mb >= size_limit or ratio >= 0.20
+    detail = (f"数据库 {info['database_bytes'] / 2**20:.1f} MB · WAL {info['wal_bytes'] / 2**20:.1f} MB · "
+              f"空闲页 {info['freelist_pages']}/{info['page_count']}（{ratio:.0%}）")
+    return {"key": "db_capacity", "label": "数据库容量",
+            "level": WARN if warning else OK,
+            "message": f"数据库与 WAL 共 {total_mb:.1f} MB" + ("，建议维护" if warning else ""),
+            "detail": detail, "fix": "vacuum" if warning else None, "metrics": info}
 
 
 def _check_database() -> list[dict]:
@@ -291,12 +311,15 @@ def _check_missing_files() -> dict:
 def _check_interrupted() -> dict:
     """任务与队列一致性：崩溃遗留、待审核积压、回收站到期未清。"""
     from backend.database import SessionLocal
-    from backend.models import Document, RecycleItem
+    from backend.models import Document, ProcessingItem, ProcessingJob, RecycleItem
 
     try:
         with SessionLocal() as db:
             stuck = db.query(Document).filter(Document.status == "processing").count()
             review = db.query(Document).filter(Document.status == "need_review").count()
+            queued = db.query(ProcessingItem).filter(ProcessingItem.status == "queued").count()
+            processing = db.query(ProcessingItem).filter(ProcessingItem.status == "processing").count()
+            paused = db.query(ProcessingJob).filter(ProcessingJob.status == "paused").count()
             overdue = db.query(RecycleItem).filter(RecycleItem.expires_at.isnot(None),
                                                    RecycleItem.expires_at < datetime.now()).count()
     except Exception as exc:  # noqa: BLE001
@@ -306,10 +329,14 @@ def _check_interrupted() -> dict:
         return {"key": "queue", "label": "处理队列", "level": WARN,
                 "message": f"{stuck} 个文档停留在「识别中」（上次异常退出留下）",
                 "detail": f"另有待审核 {review} 个", "fix": "requeue"}
-    msg = f"待审核 {review} 个" if review else "队列空闲"
+    msg = f"待处理 {queued} 个 · 识别中 {processing} 个" if queued or processing else "队列空闲"
+    if paused:
+        msg += f" · 暂停任务 {paused} 个"
+    if review:
+        msg += f" · 待审核 {review} 个"
     if overdue and settings.RECYCLE_RETENTION_DAYS:
         msg += f" · 回收站 {overdue} 项已到期待清理"
-    return {"key": "queue", "label": "处理队列", "level": INFO if review or overdue else OK,
+    return {"key": "queue", "label": "处理队列", "level": INFO if queued or processing or paused or review or overdue else OK,
             "message": msg, "detail": "", "fix": "purge_recycle" if overdue else None}
 
 
@@ -414,7 +441,7 @@ def run_checks(quick: bool = False) -> dict:
     slow = ("_check_ocr", "_check_seal", "_check_ai", "_check_email", "_check_ocr_models",
             "_check_missing_files", "_check_bundles")
     items: list[dict] = []
-    all_fns = (_check_runtime, _check_dirs, _check_disk, _check_database, _check_fts, _check_cache,
+    all_fns = (_check_runtime, _check_dirs, _check_disk, _check_database, _check_db_capacity, _check_fts, _check_cache,
                _check_interrupted, _check_recycle_conflicts, _check_missing_files, _check_bundles, _check_ocr, _check_ocr_models,
                _check_seal, _check_ai, _check_watch, _check_email, _check_security, _check_backup,
                _check_company)
@@ -432,7 +459,7 @@ def run_checks(quick: bool = False) -> dict:
             "summary": counts, "items": items, "quick": quick}
 
 
-FIXES = ("dirs", "fts", "backup_now", "preview_cache", "requeue", "purge_recycle", "prune_missing",
+FIXES = ("dirs", "fts", "backup_now", "preview_cache", "requeue", "purge_recycle", "prune_missing", "vacuum",
          "rebuild_bundles")
 
 
@@ -443,6 +470,10 @@ def repair(action: str) -> dict:
 
 
 def _repair_inner(action: str) -> dict:
+    if action == "vacuum":
+        from backend.services.database_maintenance import vacuum
+
+        return vacuum()
     if action == "dirs":
         settings.ensure_dirs()
         return {"ok": True, "detail": f"目录已创建/修复：{BASE_DIR}"}
@@ -452,14 +483,18 @@ def _repair_inner(action: str) -> dict:
         return {"ok": True, "detail": f"已清理 {clear_cache()} 个预览缓存文件"}
     if action == "requeue":
         from backend.database import SessionLocal
-        from backend.models import Document
+        from backend.models import Document, ProcessingItem, ProcessingJob
 
         with SessionLocal() as db:
             rows = db.query(Document).filter(Document.status == "processing").all()
             for d in rows:
                 d.status = "pending"
+            items = db.query(ProcessingItem).filter(ProcessingItem.status == "processing")
+            item_count = items.update({"status": "queued", "claimed_at": None}, synchronize_session=False)
+            db.query(ProcessingJob).filter(ProcessingJob.status == "interrupted").update(
+                {"status": "running", "ended_at": None, "message": ""}, synchronize_session=False)
             db.commit()
-            return {"ok": True, "detail": f"已把 {len(rows)} 个卡住的文档退回待整理"}
+            return {"ok": True, "detail": f"已恢复 {len(rows)} 个处理中断文档和 {item_count} 个队列项目"}
     if action == "prune_missing":
         from backend.database import SessionLocal
         from backend.models import Document, STATUS_RECYCLED

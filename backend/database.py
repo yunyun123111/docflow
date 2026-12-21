@@ -7,7 +7,7 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.config import settings
-from backend.models import Base
+from backend.models import Base, ProcessingItem, ProcessingJob, QueueControl
 
 logger = logging.getLogger("db")
 
@@ -223,6 +223,8 @@ LEFT JOIN (
 # create_all 只建新表、不会给已存在的表加列；用户库已在用，所以加列必须显式补。
 # 只加不删，逐列 try/except，失败也只记日志——绝不因为一次补列失败而让程序起不来。
 ADDED_COLUMNS: list[tuple[str, str, str]] = [
+    ("processing_jobs", "priority", "INTEGER NOT NULL DEFAULT 20"),
+    ("processing_jobs", "settings_snapshot", "JSON"),
     ("documents", "duplicate_primary_id", "INTEGER"),
     ("documents", "duplicate_kind", "VARCHAR(16) NOT NULL DEFAULT ''"),
     ("documents", "duplicate_previous_status", "VARCHAR(20) NOT NULL DEFAULT ''"),
@@ -319,13 +321,19 @@ def init_db() -> None:
         raw.close()
     from backend.services.defaults import seed_defaults, seed_missing
     with SessionLocal() as db:
+        if not db.get(QueueControl, 1):
+            db.add(QueueControl(id=1, maintenance_hold=False))
         seed_defaults(db)
         seed_missing(db)   # 老库也要拿到新增的分类/规则/必备单据清单
-        stale = db.execute(
-            text("UPDATE processing_jobs SET status='interrupted', message='服务重启时中断', ended_at=CURRENT_TIMESTAMP "
-                 "WHERE status='running'")
-        )
-        if stale.rowcount:
-            db.execute(text("UPDATE documents SET status='pending' WHERE status='processing'"))
-            logger.warning("恢复 %s 个被中断的整理任务", stale.rowcount)
+        # 旧版本只保存了任务汇总，没有文件清单，无法续跑；新版本把领取中的项目退回队列。
+        db.execute(text("UPDATE processing_items SET status='queued', claimed_at=NULL "
+                        "WHERE status='processing'"))
+        legacy = db.execute(text("UPDATE processing_jobs SET status='interrupted', "
+                                "message='旧版本任务无持久文件清单，请重新提交', ended_at=CURRENT_TIMESTAMP "
+                                "WHERE status='running' AND NOT EXISTS "
+                                "(SELECT 1 FROM processing_items i WHERE i.job_id=processing_jobs.id)"))
+        db.execute(text("UPDATE documents SET status='pending' WHERE status='processing'"))
+        db.execute(text("UPDATE queue_control SET maintenance_hold=0 WHERE id=1"))
+        if legacy.rowcount:
+            logger.warning("已标记 %s 个无法续跑的旧版整理任务", legacy.rowcount)
         db.commit()

@@ -129,8 +129,11 @@ def test_low_quality_and_truncation_warnings_persist_and_surface(client, db, tmp
 
     src = settings.inbox_root / "lowq.pdf"
     src.write_bytes(pdf.read_bytes())
-    _wait(client, client.post("/api/processing/jobs",
-                              json={"source_dir": str(settings.inbox_root), "recursive": True}).json()["id"])
+    # OCR engine/quality monkeypatches live in this process; the persistent queue
+    # intentionally runs recognition in a child process, so exercise this parser
+    # warning chain directly while queue behavior is covered by queue tests.
+    from backend.services.pipeline import pipeline
+    pipeline.process_file(db, src)
     db.expire_all()
     doc = db.query(Document).filter(Document.original_filename == "lowq.pdf").first()
     assert doc is not None

@@ -4,6 +4,7 @@ import { onActivated, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import http, { desktop } from '../api/client'
 import SelfCheckPanel from '../components/SelfCheckPanel.vue'
+import LocalDiagnosticsPanel from '../components/LocalDiagnosticsPanel.vue'
 import TemplateField from '../components/TemplateField.vue'
 import { useUpdateCheck } from '../composables/useUpdateCheck'
 import { ARCHIVE_PRESETS, ARCHIVE_TOKENS, RENAME_PRESETS, RENAME_TOKENS } from '../utils/templates'
@@ -59,7 +60,7 @@ async function save() {
       allow_overwrite: s.value.allow_overwrite,
       keep_original_files: s.value.keep_original_files,
       recycle_retention_days: s.value.recycle_retention_days,
-      max_workers: s.value.max_workers, max_upload_mb: s.value.max_upload_mb,
+      queue_worker_processes: s.value.queue_worker_processes, max_upload_mb: s.value.max_upload_mb,
       ocr_enabled: s.value.ocr_enabled, ocr_max_pages: s.value.ocr_max_pages,
       ai_enabled: s.value.ai.enabled, ai_base_url: s.value.ai.base_url,
       ai_model: s.value.ai.model, ai_timeout: s.value.ai.timeout, ai_disable_thinking: s.value.ai.disable_thinking,
@@ -324,8 +325,9 @@ onActivated(load)
             <el-form-item label="回收站保留天数（0=永不自动清理）">
               <el-input-number v-model="s.recycle_retention_days" :min="0" :max="3650" />
             </el-form-item>
-            <el-form-item label="并发识别线程数">
-              <el-input-number v-model="s.max_workers" :min="1" :max="16" />
+            <el-form-item label="识别 worker 进程数（重启后生效）">
+              <el-input-number v-model="s.queue_worker_processes" :min="1" :max="4" />
+              <div class="hint">每个进程同一时刻处理一个文件；增加进程会提升并发，也会增加 OCR、CPU 和磁盘负载。</div>
             </el-form-item>
             <el-form-item label="单文件上传上限 MB">
               <el-input-number v-model="s.max_upload_mb" :min="10" :max="2048" />
@@ -506,6 +508,10 @@ onActivated(load)
 
       <el-tab-pane label="系统自检" name="check">
         <SelfCheckPanel />
+      </el-tab-pane>
+
+      <el-tab-pane label="本机诊断" name="diagnostics">
+        <LocalDiagnosticsPanel />
       </el-tab-pane>
 
       <el-tab-pane label="备份与维护" name="backup">

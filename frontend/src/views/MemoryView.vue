@@ -200,6 +200,10 @@ onActivated(refreshAll)
       </el-tag>
       <el-tag type="success">关键字段正确率 {{ pct(metrics.summary.key_field_accuracy) }}</el-tag>
       <el-tag type="warning">人工修正 {{ metrics.summary.manual_correction_count }} 次</el-tag>
+      <el-tag type="info">识别运行 {{ metrics.summary.recognition_runs || 0 }} 次</el-tag>
+      <el-tag type="warning">OCR 失败 {{ pct(metrics.summary.ocr_failure_rate) }}</el-tag>
+      <el-tag type="success">人工确认准确率 {{ pct(metrics.summary.human_confirmed_accuracy) }}</el-tag>
+      <el-tag>平均处理 {{ ((metrics.summary.avg_duration_ms || 0) / 1000).toFixed(2) }} 秒</el-tag>
     </div>
     <el-table :data="metrics?.by_type || []" size="small">
       <el-table-column prop="document_type" label="单据类型" width="140" />
@@ -221,6 +225,19 @@ onActivated(refreshAll)
             （分类 {{ row.category_corrections }} / 字段 {{ row.field_corrections }} / 撤销 {{ row.undo_count }}）
           </span>
         </template>
+      </el-table-column>
+      <el-table-column prop="recognition_runs" label="识别次数" width="90" />
+      <el-table-column label="OCR 失败率" width="105">
+        <template #default="{ row }">{{ pct(row.ocr_failure_rate) }}（{{ row.ocr_failures }}/{{ row.ocr_attempted }}）</template>
+      </el-table-column>
+      <el-table-column label="确认准确率" width="110">
+        <template #default="{ row }">{{ pct(row.human_confirmed_accuracy) }}（{{ row.human_confirmed }} 份）</template>
+      </el-table-column>
+      <el-table-column label="修正率" width="90">
+        <template #default="{ row }">{{ pct(row.manual_correction_rate) }}</template>
+      </el-table-column>
+      <el-table-column label="平均时长" width="100">
+        <template #default="{ row }">{{ ((row.avg_duration_ms || 0) / 1000).toFixed(2) }} 秒</template>
       </el-table-column>
     </el-table>
   </el-card>

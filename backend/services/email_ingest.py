@@ -5,10 +5,17 @@
 from __future__ import annotations
 
 import email
+import base64
+import binascii
 import imaplib
+import io
+import os
+import quopri
+import tempfile
 import threading
 from datetime import datetime
 from email.header import decode_header
+from email.parser import BytesFeedParser
 from pathlib import Path
 
 from backend.config import settings
@@ -83,6 +90,61 @@ def _whitelisted(sender: str) -> bool:
     return (not wl) or any(w in sender.lower() for w in wl)
 
 
+def _write_part_stream(part, target: Path) -> tuple[bool, int]:
+    """分块解码 MIME 附件到临时文件；超限时马上停止并删除半成品。"""
+    payload = part.get_payload(decode=False)
+    if not isinstance(payload, str) or not payload:
+        return False, 0
+    limit = settings.MAX_UPLOAD_MB * 1024 * 1024
+    encoding = (part.get("Content-Transfer-Encoding") or "").strip().lower()
+    temp_path = target.with_name(target.name + ".part")
+    total = 0
+
+    def write_bytes(out, block: bytes) -> bool:
+        nonlocal total
+        total += len(block)
+        if total > limit:
+            return False
+        out.write(block)
+        return True
+
+    try:
+        with temp_path.open("xb") as out:
+            if encoding == "base64":
+                carry = b""
+                for pos in range(0, len(payload), 64 * 1024):
+                    carry += payload[pos:pos + 64 * 1024].encode("ascii", "ignore").translate(None, b" \t\r\n")
+                    block_len = (len(carry) // 4) * 4
+                    if block_len:
+                        block, carry = carry[:block_len], carry[block_len:]
+                        if not write_bytes(out, base64.b64decode(block)):
+                            return False, total
+                if carry and not write_bytes(out, base64.b64decode(carry)):
+                    return False, total
+            elif encoding == "quoted-printable":
+                for line in io.StringIO(payload):
+                    if not write_bytes(out, quopri.decodestring(line.encode("ascii", "replace"))):
+                        return False, total
+            else:
+                charset = part.get_content_charset() or "utf-8"
+                for pos in range(0, len(payload), 64 * 1024):
+                    piece = payload[pos:pos + 64 * 1024]
+                    try:
+                        block = piece.encode(charset, "replace")
+                    except LookupError:
+                        block = piece.encode("utf-8", "replace")
+                    if not write_bytes(out, block):
+                        return False, total
+            out.flush()
+            os.fsync(out.fileno())
+        if total == 0:
+            return False, 0
+        os.replace(temp_path, target)
+        return True, total
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 def _extract_attachments(msg, hint: str, saved: list[Path], hints: dict[str, str]) -> None:
     for part in msg.walk():
         if part.get_content_maintype() == "multipart":
@@ -93,14 +155,15 @@ def _extract_attachments(msg, hint: str, saved: list[Path], hints: dict[str, str
         if get_file_type(Path(fname)) == "unknown":
             logger.info("跳过不支持的附件类型: %s", fname)
             continue
-        payload = part.get_payload(decode=True) or b""
-        if not payload:
-            continue
-        if len(payload) > settings.MAX_UPLOAD_MB * 1024 * 1024:
-            logger.warning("跳过超大邮件附件 (%s bytes): %s", len(payload), fname)
-            continue
         target = unique_filename(settings.inbox_root, safe_filename(Path(fname).stem, Path(fname).suffix))
-        target.write_bytes(payload)
+        try:
+            written, size = _write_part_stream(part, target)
+        except (OSError, ValueError, binascii.Error) as exc:
+            logger.warning("邮件附件解码/落盘失败 %s: %s", fname, exc)
+            continue
+        if not written:
+            logger.warning("跳过空附件或超大附件（限制 %s MB）：%s", settings.MAX_UPLOAD_MB, fname)
+            continue
         saved.append(target)
         if hint:
             hints[str(target)] = hint
@@ -157,11 +220,39 @@ def _poll() -> list[Path]:
                 key = f"{settings.EMAIL_USER}:{uid.decode()}"
                 if _is_seen(key):
                     continue
-                typ, msgdata = m.uid("fetch", uid, "(BODY.PEEK[])")
-                if typ != "OK" or not msgdata or not isinstance(msgdata[0], tuple):
-                    error = "部分邮件读取失败，未收取的邮件将在下次重试"
-                    continue
-                msg = email.message_from_bytes(msgdata[0][1])
+                fetch_error = ""
+                settings.temp_dir.mkdir(parents=True, exist_ok=True)
+                fd, spool_name = tempfile.mkstemp(prefix="mail-", suffix=".eml", dir=settings.temp_dir)
+                spool = Path(spool_name)
+                try:
+                    offset = 0
+                    chunk_size = 64 * 1024
+                    with os.fdopen(fd, "wb") as out:
+                        while True:
+                            typ, msgdata = m.uid("fetch", uid, f"(BODY.PEEK[]<{offset}.{chunk_size}>)")
+                            if typ != "OK" or not msgdata or not isinstance(msgdata[0], tuple):
+                                fetch_error = "部分邮件读取失败，未收取的邮件将在下次重试"
+                                break
+                            block = msgdata[0][1]
+                            if not block:
+                                break
+                            out.write(block)
+                            offset += len(block)
+                            if offset > settings.MAX_UPLOAD_MB * 1024 * 1024:
+                                fetch_error = "邮件正文超过本机单附件大小上限，已跳过"
+                                break
+                            if len(block) < chunk_size or len(block) > chunk_size:
+                                break
+                    if fetch_error:
+                        error = fetch_error
+                        continue
+                    parser = BytesFeedParser()
+                    with spool.open("rb") as source:
+                        while block := source.read(chunk_size):
+                            parser.feed(block)
+                    msg = parser.close()
+                finally:
+                    spool.unlink(missing_ok=True)
                 sender = _decoded(msg.get("From", ""))
                 subject = _decoded(msg.get("Subject", ""))
                 if not _whitelisted(sender):

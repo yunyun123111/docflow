@@ -25,6 +25,17 @@ def append_text_safe(sheet, row) -> None:
                 except ValueError:
                     pass
         values.append(value)
+    if getattr(sheet, "_write_only", False) or sheet.__class__.__name__ == "WriteOnlyWorksheet":
+        from openpyxl.cell import WriteOnlyCell
+
+        cells = []
+        for value in values:
+            cell = WriteOnlyCell(sheet, value=value) if isinstance(value, str) and _needs_formula_escape(value) else value
+            if not isinstance(cell, str) and getattr(cell, "value", None) is not None and isinstance(value, str):
+                cell.data_type = "s"
+            cells.append(cell)
+        sheet.append(cells)
+        return
     sheet.append(values)
     for cell, value in zip(sheet[sheet.max_row], values):
         if isinstance(value, str) and _needs_formula_escape(value):

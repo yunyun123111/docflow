@@ -20,7 +20,7 @@ RES_DIR = Path(str(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent.
 # BASE_DIR：可写数据根。打包后落在 %LOCALAPPDATA%\DocFlow，换 exe 不丢数据、不需要管理员权限
 _HOME = RES_DIR if not IS_FROZEN else Path(os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA') or str(Path.home())) / 'DocFlow'
 BASE_DIR = Path(os.environ.get('DOCFLOW_HOME') or str(_HOME))
-VERSION = '2.7.2'
+VERSION = '2.7.3'
 _COMPANY_SPLIT_RE = re.compile(r"[,，、;；\r\n]+")
 
 
@@ -84,6 +84,12 @@ class Settings(BaseSettings):
 
     # 处理
     MAX_WORKERS: int = 4
+    QUEUE_WORKER_PROCESSES: int = 1                         # 独立识别进程数；每个进程同一时刻处理一个文件
+    QUEUE_MAX_RETRIES: int = 2
+    QUEUE_MIN_INTERVAL_SECONDS: float = 0.0                 # 0 = 不限速；限制每个 worker 相邻任务的间隔
+    OPERATION_LOG_RETENTION_DAYS: int = 180
+    DB_WARN_SIZE_MB: int = 1024
+    DATA_WARN_FREE_GB: int = 5
     MIN_FILE_AGE_SECONDS: int = 3                                 # 文件稳定性门槛（监控/上传共用）
     WATCH_ENABLED: bool = False
     WATCH_DIRS: str = "[]"                                        # JSON 数组

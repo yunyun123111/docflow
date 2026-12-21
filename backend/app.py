@@ -42,8 +42,12 @@ def _maintenance_loop() -> None:
             if day != last_day:
                 with maintenance.access(), SessionLocal() as db:
                     from backend.services import backup, recycle
+                    from backend.services.database_maintenance import prune_operation_logs
 
                     recycle.purge_expired(db)
+                    removed_logs = prune_operation_logs(db)
+                    if removed_logs:
+                        logger.info("按 180 天保留策略清理 %s 条非撤销/非质量流水", removed_logs)
                     backup.auto_backup_tick()
                     last_day = day
         except maintenance.Busy:
@@ -60,7 +64,9 @@ async def lifespan(app: FastAPI):
     logger.info("=== %s 启动 (host=%s) ===", settings.APP_NAME, settings.HOST)
     init_db()
     from backend.services import email_ingest, reconciliation, watcher
+    from backend.services.pipeline import pipeline
 
+    pipeline.start_workers()
     watcher.sync_from_settings()
     email_ingest.sync_from_settings()
     reconciliation.sync_scheduler()
@@ -72,6 +78,7 @@ async def lifespan(app: FastAPI):
         stop.set()
     watcher.stop()
     email_ingest.stop()
+    pipeline.stop_workers(timeout=20)
     logger.info("=== %s 退出 ===", settings.APP_NAME)
 
 
@@ -159,12 +166,13 @@ async def _coordinate_data(request, call_next):
                          "/api/processing/dry-run/confirm"))
         or (path.startswith("/api/processing/jobs/") and path.endswith("/undo"))
         or (path.startswith("/api/logs/") and path.endswith("/undo"))
+        or path == "/api/system/repair/vacuum"
     )
     try:
         with maintenance.access(exclusive):
             if exclusive:
                 from backend.services.pipeline import pipeline
-                if pipeline.has_running():
+                if path != "/api/system/repair/vacuum" and pipeline.has_running():
                     raise maintenance.Busy("请等待整理任务完成后再操作")
             return await call_next(request)
     except maintenance.Busy as exc:

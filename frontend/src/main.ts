@@ -6,6 +6,16 @@ import { createApp } from 'vue'
 import App from './App.vue'
 import router from './router'
 import './styles/main.css'
+import { recordDiagnostic } from './utils/diagnostics'
+
+window.addEventListener('error', (event) => {
+  recordDiagnostic({ kind: 'runtime', name: event.filename || 'window.error',
+    message: `${event.message || '前端运行错误'}${event.lineno ? ` (${event.lineno}:${event.colno})` : ''}`.slice(0, 240) })
+})
+window.addEventListener('unhandledrejection', (event) => {
+  const reason = event.reason instanceof Error ? event.reason.message : String(event.reason || '未处理的异步错误')
+  recordDiagnostic({ kind: 'runtime', name: 'unhandledrejection', message: reason.slice(0, 240) })
+})
 
 // pdf.js 4.x 依赖 Promise.withResolvers；旧版 WebView2/浏览器没有，这里补齐
 if (typeof (Promise as any).withResolvers !== 'function') {
