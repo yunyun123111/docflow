@@ -276,7 +276,7 @@ function openDoc(d: any) {
         </div>
         <div class="stat-foot">
           <span>待审 {{ ov.need_review ?? 0 }} · 待整理 {{ ov.pending ?? 0 }} · 磁盘可用
-            {{ ((info?.data_free_mb || 0) / 1024).toFixed(0) }} GB</span>
+            {{ info?.data_free_mb != null ? `${(info.data_free_mb / 1024).toFixed(0)} GB` : '—' }}</span>
           <a class="promo-link" @click="router.push('/library')">查看文档库 →</a>
         </div>
       </div>
@@ -390,7 +390,7 @@ function openDoc(d: any) {
           </div>
           <div class="h-item">
             <div class="h-title">存储</div>
-            <div class="h-value">{{ ((info?.data_free_mb || 0) / 1024).toFixed(0) }} GB 可用</div>
+            <div class="h-value">{{ info?.data_free_mb != null ? `${(info.data_free_mb / 1024).toFixed(0)} GB 可用` : '—' }}</div>
             <div class="h-sub muted">归档 {{ ov.archived ?? 0 }} 个文件</div>
             <el-button size="small" @click="router.push('/library')">文档库</el-button>
           </div>

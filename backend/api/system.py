@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
 import time
 from datetime import datetime
 
@@ -42,7 +43,7 @@ def info(request: Request):
         "host": settings.HOST,
         "desktop_shell": os.environ.get("DOCFLOW_DESKTOP") == "1",
         "os": f"{platform.system()} {platform.release()}",
-        "data_free_mb": int(__import__("shutil").disk_usage(str(runtime_info()["data_dir"])).free / 2**20),
+        "data_free_mb": int(shutil.disk_usage(str(settings.document_root)).free / 2**20),
     })
     return ri
 

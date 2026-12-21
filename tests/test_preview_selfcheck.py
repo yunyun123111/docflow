@@ -233,6 +233,25 @@ def test_system_info_describes_runtime(client):
     assert Path(info["data_dir"]).is_dir()
 
 
+def test_system_info_checks_configured_archive_disk(client, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import backend.api.system as system_api
+    from backend.config import settings
+
+    checked_paths = []
+    monkeypatch.setattr(settings, "DOCUMENT_ROOT", str(tmp_path))
+    monkeypatch.setattr(
+        system_api.shutil, "disk_usage",
+        lambda path: checked_paths.append(str(path)) or SimpleNamespace(free=3 * 1024**3),
+    )
+
+    info = client.get("/api/system/info").json()
+
+    assert checked_paths == [str(tmp_path)]
+    assert info["data_free_mb"] == 3 * 1024
+
+
 def test_desktop_launcher_helpers(tmp_path):
     import os
 
