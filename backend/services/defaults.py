@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from backend.models import Category, CategoryKeyword, ClassifyRule, DocRequirement, FieldDefinition, RenameTemplate
+from backend.models import (
+    Category, CategoryKeyword, ClassifyRule, DocRequirement, FieldDefinition, FilenameRule, RenameTemplate,
+)
 
 DEFAULT_TREE: dict[str, tuple[list[str], list[str]]] = {
     "合同": (["采购合同", "销售合同", "框架合同", "补充协议", "结算单", "货权转移"],
@@ -28,6 +30,16 @@ DEFAULT_TYPE_RULES = [
     ("入库单", "入库单", "keyword", "入库", 0.88),   # 采购合同必备单据，缺了规则就永远识别不出来
     ("收付款凭证", "收付款凭证", "regex",
      "收款凭证|付款凭证|转账凭证|进账单|电子回单|支付凭证", 0.88),
+]
+
+# 文件名直达规则（旧版沿用）：业务编码前缀 → 合同叶子分类。
+# 命中即直接归档，不解析 / 不 OCR / 不调 AI；用户可在「规则中心 → 文件名规则」里停用或修改。
+DEFAULT_DIRECT_FILENAME_RULES: list[tuple[str, str, str, str]] = [
+    # (文件名匹配正则, 目标分类路径, 单据类型, 备注)；类型写「合同」、细分交给分类叶子，与识别链口径一致
+    ("SJWLXS", "合同/销售合同", "合同", "SJWLXS=销售合同"),
+    ("HSYCXS", "合同/销售合同", "合同", "HSYCXS=销售合同"),
+    ("SJWLCG", "合同/采购合同", "合同", "SJWLCG=采购合同"),
+    ("HSYCCG", "合同/采购合同", "合同", "HSYCCG=采购合同"),
 ]
 
 # 必备单据清单：决定“缺发票/缺提货单”这类可上传补齐的差异。
@@ -205,6 +217,20 @@ def seed_missing(db: Session) -> None:
         if key not in have_fields:
             db.add(FieldDefinition(**item))
             added = True
+
+    # 文件名直达规则：只补缺，不动用户改过的规则；目标分类不存在则跳过
+    have_direct = {(r.regex or "").lower() for r in db.query(FilenameRule)
+                   .filter(FilenameRule.kind == "direct").all()}
+    for pattern, path, doc_type, note in DEFAULT_DIRECT_FILENAME_RULES:
+        if pattern.lower() in have_direct:
+            continue
+        cat = db.query(Category).filter(Category.path == path).first()
+        if cat is None:
+            continue
+        db.add(FilenameRule(name=note, kind="direct", regex=pattern, replacement="",
+                            category_id=cat.id, document_type=doc_type, confidence=0.99,
+                            priority=100, enabled=True))
+        added = True
 
     if added:
         db.commit()

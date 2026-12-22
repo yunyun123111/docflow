@@ -21,7 +21,8 @@ from backend.models import (
     STATUS_PROCESSING, STATUS_RECYCLED,
 )
 from backend.schemas import (
-    BatchDeleteRequest, BatchIds, DocumentPatchRequest, ExportZipRequest, RenameRequest,
+    BatchDeleteRequest, BatchIds, DocumentPatchRequest, ExportZipRequest, RelocateRequest,
+    RenameRequest,
 )
 from backend.services import search as search_service
 from backend.services.archive import operation_detail, sha256_file
@@ -284,6 +285,29 @@ def export_table(
     )
 
 
+@router.get("/relocate/status")
+def relocate_status(db: Session = Depends(get_db)):
+    """磁盘上找不到文件的文档清单（重定位前的体检）。"""
+    from backend.services import relocate as relocate_service
+
+    docs = relocate_service.missing_documents(db)
+    return {"missing_count": len(docs), "missing": [
+        {"id": d.id, "original_filename": d.original_filename, "current_filename": d.current_filename,
+         "current_path": d.current_path, "status": d.status} for d in docs[:200]]}
+
+
+@router.post("/relocate")
+def relocate_documents(req: RelocateRequest, db: Session = Depends(get_db)):
+    """按文件名 + 大小（可选内容哈希）找回被挪走/改名的文件并更新库内路径。"""
+    from backend.services import relocate as relocate_service
+
+    roots = [r for r in (req.search_roots or []) if r and r.strip()]
+    for r in roots:
+        if not Path(r).is_dir():
+            raise HTTPException(400, f"扫描目录不存在：{r}")
+    return relocate_service.relocate(db, roots=roots or None, by_hash=req.by_hash, dry_run=req.dry_run)
+
+
 @router.get("/{doc_id}")
 def get_document(doc_id: int, db: Session = Depends(get_db)):
     from backend.services import field_defs, quantities
@@ -482,6 +506,40 @@ def delete_document(doc_id: int, db: Session = Depends(get_db)):
         raise HTTPException(400, str(e)) from e
     return {"ok": True, "recycle_id": item.id, "file_missing": not item.recycled_path,
             "expires_at": item.expires_at.isoformat(timespec="seconds") if item.expires_at else None}
+
+
+@router.post("/batch-reprocess")
+def batch_reprocess(req: BatchIds, db: Session = Depends(get_db)):
+    """批量重新识别：过滤可编辑且磁盘存在者，合并成一个后台任务（上限 200 份）。"""
+    ids = list(dict.fromkeys(req.ids or []))
+    if not ids:
+        raise HTTPException(400, "未选择文档")
+    if len(ids) > 200:
+        raise HTTPException(400, f"一次最多重新识别 200 份文档（当前 {len(ids)} 份），请分批操作")
+    paths: list[Path] = []
+    doc_ids: list[int] = []
+    skipped: list[dict] = []
+    for doc_id in ids:
+        doc = db.get(Document, doc_id)
+        if not doc:
+            skipped.append({"id": doc_id, "reason": "文档不存在"})
+            continue
+        if doc.status == STATUS_RECYCLED:
+            skipped.append({"id": doc_id, "reason": "文档在回收站中"})
+            continue
+        if doc.status == STATUS_PROCESSING:
+            skipped.append({"id": doc_id, "reason": "文档正在识别中"})
+            continue
+        p = Path(doc.current_path or doc.original_path)
+        if not p.is_file():
+            skipped.append({"id": doc_id, "reason": "磁盘文件不存在"})
+            continue
+        paths.append(p)
+        doc_ids.append(doc_id)
+    if not paths:
+        raise HTTPException(400, "所选文档都不可重新识别（在回收站 / 识别中 / 文件缺失）")
+    job = pipeline.start_files_job(db, paths, kind="reprocess", source="batch", document_ids=doc_ids)
+    return {"ok": True, "job_id": job.id, "count": len(paths), "skipped": skipped}
 
 
 @router.post("/batch-undo")

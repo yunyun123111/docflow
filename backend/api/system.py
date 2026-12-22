@@ -131,3 +131,15 @@ def update_check(force: bool = True):
 def update_ignore(req: UpdateIgnoreRequest):
     """忽略或取消忽略指定版本的更新提醒。"""
     return updater.set_ignored_version(req.version)
+
+
+@router.post("/update/start")
+def update_start():
+    """开始应用内更新（仅 Windows 打包桌面版；源码模式返回 supported=false）。"""
+    return updater.start_update()
+
+
+@router.get("/update/progress")
+def update_progress():
+    """读取应用内更新进度状态机（不发起网络请求）。"""
+    return updater.update_progress()

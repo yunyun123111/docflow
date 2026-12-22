@@ -13,6 +13,13 @@ http.interceptors.request.use((config) => {
   return config
 })
 
+const RETRY_DELAYS = [600, 1200]
+
+function busyDetail(error: any): string {
+  const d = error?.response?.data?.detail
+  return typeof d === 'string' ? d : ''
+}
+
 http.interceptors.response.use(
   (r) => {
     const config = r.config as any
@@ -20,9 +27,18 @@ http.interceptors.response.use(
       status: r.status, duration_ms: Math.round(performance.now() - Number(config.__docflowStartedAt || performance.now())) })
     return r.data
   },
-  (error) => {
+  async (error) => {
     const status = error?.response?.status
     const config = error?.config as any
+    // 409 Busy/正在处理：服务端尚未执行该请求，退避后自动重试 ≤2 次（600ms / 1200ms）
+    if (status === 409 && config && /正在|请等待/.test(busyDetail(error))) {
+      const tried = Number(config.__docflowRetryCount || 0)
+      if (tried < RETRY_DELAYS.length) {
+        config.__docflowRetryCount = tried + 1
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[tried]))
+        return http.request(config)
+      }
+    }
     if (config) recordDiagnostic({ kind: 'api', name: `${String(config.method || 'GET').toUpperCase()} ${String(config.url || '').split('?')[0]}`,
       status, duration_ms: Math.round(performance.now() - Number(config.__docflowStartedAt || performance.now())),
       message: String(error?.response?.data?.detail || error?.message || '请求失败').slice(0, 240) })

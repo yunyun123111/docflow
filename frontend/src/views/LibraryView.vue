@@ -156,6 +156,17 @@ async function batchExport() {
   ElMessage.success(`已打包 ${ids2.length} 个文件`)
 }
 
+async function batchReprocess() {
+  const ids = selected.value.map((s) => s.id)
+  if (!ids.length) return
+  if (ids.length > 200) { ElMessage.warning('一次最多重新识别 200 份文档，请分批操作'); return }
+  await ElMessageBox.confirm(`重新识别选中的 ${ids.length} 份文档？已人工修改的字段不会被覆盖。`, '批量重新识别')
+  const r: any = await http.post('/documents/batch-reprocess', { ids })
+  const skipped = r.skipped?.length || 0
+  ElMessage.success(`已提交重新识别任务 #${r.job_id}：${r.count} 份${skipped ? `，跳过 ${skipped} 份` : ''}`)
+  load()
+}
+
 async function batchUndo(row?: any) {
   const targets = row ? [row] : selected.value
   await ElMessageBox.confirm(`撤销 ${targets.length} 个文档的整理结果（文件回到原位）？`, '撤销')
@@ -269,6 +280,7 @@ onActivated(() => load())
         </el-dropdown>
         <el-button size="small" :disabled="!selected.length" @click="batchExport">打包下载</el-button>
         <el-button size="small" :disabled="!selected.length" @click="batchUndo()">批量撤销</el-button>
+        <el-button size="small" :disabled="!selected.length" @click="batchReprocess">重新识别</el-button>
         <el-button size="small" @click="load">刷新</el-button>
         <el-button size="small" @click="duplicatesOpen = true">重复件与版本</el-button>
       </div>

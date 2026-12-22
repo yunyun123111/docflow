@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from backend.database import get_db
 from backend.models import RecycleItem
-from backend.schemas import BatchIds
+from backend.schemas import RecycleBatchPurgeRequest, RecycleBatchRequest
 from backend.services import recycle as svc
 from backend.services.recycle import RecycleError
 
@@ -29,6 +29,52 @@ def _out(i: RecycleItem) -> dict:
 @router.get("")
 def listing(db: Session = Depends(get_db)):
     return [_out(i) for i in db.query(RecycleItem).order_by(RecycleItem.id.desc()).all()]
+
+
+@router.post("/batch-restore")
+def batch_restore(req: RecycleBatchRequest, db: Session = Depends(get_db)):
+    """批量恢复：逐条复用单条 restore 逻辑，失败项不阻断其他项。"""
+    done: list[int] = []
+    errors: list[dict] = []
+    for item_id in dict.fromkeys(req.item_ids or []):
+        item = db.get(RecycleItem, item_id)
+        if not item:
+            errors.append({"id": item_id, "error": "回收项不存在"})
+            continue
+        try:
+            svc.restore(db, item)
+            done.append(item_id)
+        except RecycleError as e:
+            db.rollback()
+            errors.append({"id": item_id, "error": str(e)})
+        except Exception as e:  # noqa: BLE001
+            db.rollback()
+            errors.append({"id": item_id, "error": str(e)[:160]})
+    return {"done": done, "errors": errors}
+
+
+@router.post("/batch-purge")
+def batch_purge(req: RecycleBatchPurgeRequest, db: Session = Depends(get_db)):
+    """批量彻底删除：必须显式 confirm=true；逐条执行并汇报失败原因。"""
+    if not req.confirm:
+        raise HTTPException(400, "批量彻底删除需要 confirm=true")
+    done: list[int] = []
+    errors: list[dict] = []
+    for item_id in dict.fromkeys(req.item_ids or []):
+        item = db.get(RecycleItem, item_id)
+        if not item:
+            errors.append({"id": item_id, "error": "回收项不存在"})
+            continue
+        try:
+            svc.purge(db, item)
+            done.append(item_id)
+        except RecycleError as e:
+            db.rollback()
+            errors.append({"id": item_id, "error": str(e)})
+        except Exception as e:  # noqa: BLE001
+            db.rollback()
+            errors.append({"id": item_id, "error": str(e)[:160]})
+    return {"done": done, "errors": errors}
 
 
 @router.post("/{item_id}/restore")

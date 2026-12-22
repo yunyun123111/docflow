@@ -34,7 +34,8 @@ from backend.services.fingerprint import fingerprint as make_fp
 from backend.services.memory import record_hit
 from backend.services import naming, naming_memory
 from backend.services.naming import render_name, render_path
-from backend.services.parser import get_file_type, parse_file
+from backend.services.parser import ParseResult, get_file_type, parse_file
+from backend.services import rules as rules_service
 from backend.services.seal import check as seal_check
 from backend.utils.fs import safe_filename, unique_filename
 from backend.utils.logger import get_logger
@@ -365,8 +366,18 @@ class Pipeline:
             db.commit()
             return dup
         safe_name = safe_filename(path.stem, path.suffix)
+        raw_name = path.name
+        clean_name = raw_name
+        try:
+            # 清洗规则（文件名规则 kind=clean）：只改展示名与后续识别用的名字，磁盘原路径保留可追溯
+            cleaned_stem = rules_service.apply_filename_rules(db, path.stem).strip()
+            if cleaned_stem and cleaned_stem != path.stem:
+                clean_name = cleaned_stem + path.suffix
+                safe_name = safe_filename(cleaned_stem, path.suffix)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("文件名清洗失败 %s: %s", raw_name, exc)
         doc = Document(
-            original_filename=path.name, current_filename=safe_name,
+            original_filename=raw_name, current_filename=safe_name,
             original_path=str(path), current_path=str(path),
             file_type=ftype, mime_type=_mime(ftype),
             file_size=path.stat().st_size, sha256=digest,
@@ -375,7 +386,8 @@ class Pipeline:
         db.add(doc)
         db.commit()
         db.refresh(doc)
-        log_operation(db, "import", document_id=doc.id, old_path=str(path), new_path=str(path))
+        log_operation(db, "import", document_id=doc.id, old_path=str(path), new_path=str(path),
+                      detail=f"文件名清洗：{raw_name} → {clean_name}" if clean_name != raw_name else "")
         db.commit()
         return doc
 
@@ -388,33 +400,52 @@ class Pipeline:
         doc.status = STATUS_PROCESSING
         db.commit()
         path = Path(doc.current_path or doc.original_path)
-        try:
-            parsed = parse_file(path)
-        except Exception as e:  # noqa: BLE001
-            doc.status = STATUS_FAILED
-            doc.error = f"parse: {e}"
-            run.status = STATUS_FAILED
-            run.duration_ms = int((time.perf_counter() - run_started) * 1000)
-            run.ended_at = datetime.now()
-            run.ocr_attempted = bool(settings.OCR_ENABLED and doc.file_type in ("pdf", "image"))
-            run.ocr_failed = run.ocr_attempted
-            db.commit()
-            if count_job:
-                self._bump(db, job_id, "failed")
-            return doc
+        # 证据只用用户上传时的原始名：current_filename 是上一次识别自己拼出来的，
+        # 拿它再喂回去，被判成「发票_20260512_…pdf」的合同就永远翻不回来。
+        # 原始名先过一遍清洗规则（副本、(1) 之类），再交给直达规则与字段/分类。
+        probe_name = rules_service.apply_filename_rules(
+            db, doc.original_filename or doc.current_filename or "")
+        direct = rules_service.match_direct_rule(db, probe_name)
+        direct_ok = bool(direct and direct.confidence >= settings.AUTO_ARCHIVE_THRESHOLD)
+        if direct_ok:
+            # 文件名直达：用户显式约定的最短通道，不解析、不 OCR、不调 AI
+            parsed = ParseResult(text="", pages=0, ocr_used=False, warnings=[],
+                                 page_starts=[], needs_review=False)
+        else:
+            try:
+                parsed = parse_file(path)
+            except Exception as e:  # noqa: BLE001
+                doc.status = STATUS_FAILED
+                doc.error = f"parse: {e}"
+                run.status = STATUS_FAILED
+                run.duration_ms = int((time.perf_counter() - run_started) * 1000)
+                run.ended_at = datetime.now()
+                run.ocr_attempted = bool(settings.OCR_ENABLED and doc.file_type in ("pdf", "image"))
+                run.ocr_failed = run.ocr_attempted
+                db.commit()
+                if count_job:
+                    self._bump(db, job_id, "failed")
+                return doc
 
         from backend.models import space_cjk
 
         db.merge(DocumentText(document_id=doc.id, text=parsed.text,
                               text_spaced=space_cjk(parsed.text)))
         doc.parse_warnings = list(parsed.warnings)
-        # 证据只用用户上传时的原始名：current_filename 是上一次识别自己拼出来的，
-        # 拿它再喂回去，被判成「发票_20260512_…pdf」的合同就永远翻不回来。
-        probe_name = doc.original_filename or doc.current_filename or ""
         extracted = fields_service.extract(probe_name, parsed.text, db=db)
         cls = classify(db, probe_name, parsed.text, extracted.values)
         if cls.document_type:
             extracted = fields_service.extract(probe_name, parsed.text, db=db, document_type=cls.document_type)
+        if direct_ok:
+            cls.detail["skipped_ocr"] = True
+        ledger_hit = None
+        if not direct_ok:
+            try:
+                from backend.services.reconciliation import match_ledger_for_doc
+
+                ledger_hit = match_ledger_for_doc(db, extracted.values, cls.document_type)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("台账比对失败（忽略，继续）: %s", exc)
         doc.document_type = cls.document_type
         doc.suggested_category_id = cls.category_id
         doc.title = (doc.current_filename or doc.original_filename).rsplit(".", 1)[0]
@@ -434,19 +465,78 @@ class Pipeline:
         for name, (value, conf) in cls.ai_fields.items():
             if name not in extracted.values:
                 self._set_field(db, doc.id, name, str(value), "ai", conf)
+        # 视觉 KIE 兜底（默认关闭）：OCR 质量差或合同编号/金额缺失、低置信度时，把扫描页交给多模态模型
+        kie_fields: dict[str, str] = {}
+        if not direct_ok:
+            kie_out = None
+            try:
+                from backend.services import ocr_kie
+
+                kie_out = ocr_kie.run_kie(path, doc.file_type, parsed, extracted.values)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("视觉 KIE 兜底失败（忽略，继续）: %s", exc)
+            if kie_out is not None:
+                detail = dict(doc.confidence_detail or {})
+                detail["kie"] = {"triggered": True, "reason": kie_out.get("reason", ""),
+                                 "ok": bool(kie_out.get("ok")), "applied": []}
+                if kie_out.get("ok"):
+                    kconf = min(0.9, float(kie_out.get("confidence") or 0.8))
+                    applied: list[str] = []
+                    for name, value in (kie_out.get("fields") or {}).items():
+                        if name not in ocr_kie.KIE_FIELDS:
+                            continue
+                        cur = extracted.values.get(name)
+                        cur_val = str(cur[0]) if cur else ""
+                        cur_conf = float(cur[1]) if cur and cur[1] is not None else 0.0
+                        if cur_val.strip() and cur_conf >= float(settings.OCR_KIE_MIN_SCORE):
+                            continue  # 规则已有把握的字段不动
+                        existing = db.query(DocumentField).filter(
+                            DocumentField.document_id == doc.id, DocumentField.name == name).first()
+                        if existing is not None and existing.source == "manual":
+                            continue  # 人工填过的不动
+                        self._set_field(db, doc.id, name, str(value), "kie", kconf, {"source": "kie"})
+                        kie_fields[name] = str(value)
+                        applied.append(name)
+                    detail["kie"]["applied"] = applied
+                    if applied:
+                        detail["kie"]["confidence"] = kconf
+                doc.confidence_detail = detail
         # 上一轮误判写错的字段必须清掉：重新识别只覆盖同名项，不删就会一直挂着假的「公司名称/金额」
-        keep_names = set(extracted.values) | set(cls.ai_fields)
+        keep_names = set(extracted.values) | set(cls.ai_fields) | set(kie_fields)
         for stale in [x for x in doc.fields
                       if x.source != "manual" and x.name not in keep_names]:
             db.delete(stale)
         db.flush()
+
+        if ledger_hit:
+            from backend.services.reconciliation import ledger_overrides
+
+            live_now = {f.name: f for f in db.query(DocumentField)
+                        .filter(DocumentField.document_id == doc.id).all()}
+            applied: list[str] = []
+            skipped_manual: list[str] = []
+            for ov in ledger_overrides(ledger_hit, {k: f.value for k, f in live_now.items()}):
+                cur = live_now.get(ov["name"])
+                if cur is not None and cur.source == "manual":
+                    skipped_manual.append(ov["name"])
+                    continue
+                self._set_field(db, doc.id, ov["name"], ov["value"], "ledger", 0.95, ov["evidence"])
+                applied.append(ov["name"])
+            db.flush()
+            detail = dict(doc.confidence_detail or {})
+            detail["ledger"] = {"matched": True, "row_id": ledger_hit["row_id"],
+                                "ledger_id": ledger_hit["ledger_id"], "method": ledger_hit["method"],
+                                "score": ledger_hit["score"], "applied": applied,
+                                "skipped_manual": skipped_manual}
+            doc.confidence_detail = detail
 
         from backend.services import field_defs
 
         live_rows = db.query(DocumentField).filter(DocumentField.document_id == doc.id).all()
         live_map = {f.name: (f.value, f.confidence) for f in live_rows}
         live_ev = {f.name: dict(f.evidence or {}) for f in live_rows}
-        field_issues = field_defs.validate_fields(
+        # 直达规则是用户显式约定「这类文件名一定是 X」：不因必填字段缺失被拦回审核
+        field_issues = [] if direct_ok else field_defs.validate_fields(
             db, doc.document_type, live_map, target_status="archived", evidences=live_ev,
         )
         if field_issues:
@@ -470,6 +560,8 @@ class Pipeline:
         candidate_values = {name: str(value) for name, (value, _conf) in extracted.values.items()}
         candidate_values.update({name: str(value) for name, (value, _conf) in cls.ai_fields.items()
                                  if name not in candidate_values})
+        for _name, _val in kie_fields.items():
+            candidate_values.setdefault(_name, str(_val))
         ocr_markers = ("OCR", "扫描识别")
         run.ocr_used = bool(parsed.ocr_used)
         run.ocr_attempted = bool(parsed.ocr_used or (settings.OCR_ENABLED and doc.file_type in ("pdf", "image")
@@ -480,8 +572,8 @@ class Pipeline:
         run.predicted_category_id = doc.suggested_category_id
         run.candidate_values = candidate_values
         threshold = settings.REVIEW_THRESHOLD if hint_cat else settings.AUTO_ARCHIVE_THRESHOLD
-        if not parsed.needs_review and not field_issues and cls.confidence >= threshold:
-            self.archive_auto(db, doc, cls)
+        if (direct_ok or (not parsed.needs_review and not field_issues)) and cls.confidence >= threshold:
+            self.archive_auto(db, doc, cls, probe_name=probe_name)
             if count_job:
                 self._bump(db, job_id, "archived")
         else:
@@ -496,14 +588,15 @@ class Pipeline:
         db.commit()
         return doc
 
-    def archive_auto(self, db: Session, doc: Document, cls) -> None:
+    def archive_auto(self, db: Session, doc: Document, cls, probe_name: str | None = None) -> None:
         db.flush()
         # 命中的样本/模板记一票：学习页靠它判断哪条记忆在真正干活
         record_hit(db, cls.detail)
         ext = Path(doc.current_path).suffix
         fields_map = self._fields_map(db, doc)
         choice = naming.resolve_choice(db, doc.document_type)
-        original = Path(doc.original_filename).stem
+        # 兜底原名用清洗后的名字（副本 / (1) 不该被拼进归档文件名）
+        original = Path(probe_name or doc.original_filename).stem
         from backend.services import field_defs
 
         aliases = field_defs.alias_map(db, doc.document_type)
@@ -547,6 +640,7 @@ class Pipeline:
     def rename(self, db: Session, doc: Document, base: str) -> str:
         """手动重命名（托管目录内原地改名；外部原文件改复制到待整理区，保留原件）；顺手学习命名习惯。"""
         src = Path(doc.current_path or doc.original_path)
+        base = rules_service.apply_filename_rules(db, base).strip() or base
         new_name = safe_filename(base, src.suffix)
         if new_name == src.name:
             return new_name
@@ -584,9 +678,11 @@ class Pipeline:
         from backend.services import field_defs
 
         aliases = field_defs.alias_map(db, doc.document_type)
+        original = Path(rules_service.apply_filename_rules(db, doc.original_filename or "")
+                        or doc.original_filename).stem
         new_name = render_name(choice.pattern, self._fields_map(db, doc), src.suffix,
                                doc.document_type, cat.path if cat else "", datetime.now(),
-                               Path(doc.original_filename).stem, aliases=aliases)
+                               original, aliases=aliases)
         if new_name == src.name:
             return None
         target = _u(src.parent, new_name)

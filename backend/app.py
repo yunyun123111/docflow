@@ -168,15 +168,23 @@ async def _coordinate_data(request, call_next):
         or (path.startswith("/api/logs/") and path.endswith("/undo"))
         or path == "/api/system/repair/vacuum"
     )
+    # 获取许可可能等待（默认最多 8 秒），放到线程池里做，避免阻塞事件循环
+    from starlette.concurrency import run_in_threadpool
+
     try:
-        with maintenance.access(exclusive):
-            if exclusive:
-                from backend.services.pipeline import pipeline
-                if path != "/api/system/repair/vacuum" and pipeline.has_running():
-                    raise maintenance.Busy("请等待整理任务完成后再操作")
-            return await call_next(request)
+        token = await run_in_threadpool(maintenance.acquire, exclusive, None)
     except maintenance.Busy as exc:
         return JSONResponse({"detail": str(exc)}, status_code=409)
+    try:
+        if exclusive:
+            from backend.services.pipeline import pipeline
+            if path != "/api/system/repair/vacuum" and pipeline.has_running():
+                raise maintenance.Busy("请等待整理任务完成后再操作")
+        return await call_next(request)
+    except maintenance.Busy as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+    finally:
+        maintenance.release(token, exclusive)
 
 
 def _include(router):

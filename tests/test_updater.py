@@ -280,3 +280,116 @@ def test_update_endpoints_and_settings_roundtrip(client, monkeypatch):
     got = client.get("/api/settings").json()
     assert got["update"]["enabled"] is False
     assert got["update"]["custom_url"] == "https://mirror.example.com/latest.json"
+
+
+# ======================= 应用内更新（T9） =======================
+
+def test_pick_update_asset_prefers_zip():
+    assets = [
+        {"name": "DocFlow-Setup-9.9.9.exe", "download_url": "https://x/setup.exe", "size": 100},
+        {"name": "DocFlow-9.9.9.zip", "download_url": "https://x/DocFlow-9.9.9.zip", "size": 200},
+        {"name": "DocFlow-desktop-9.9.9.zip", "download_url": "https://x/desktop.zip", "size": 150},
+    ]
+    picked = updater.pick_update_asset(assets, assets[0])
+    assert picked["name"] == "DocFlow-desktop-9.9.9.zip"
+    only_exe = [assets[0]]
+    assert updater.pick_update_asset(only_exe, assets[0])["name"] == "DocFlow-Setup-9.9.9.exe"
+    assert updater.pick_update_asset([], None) is None
+
+
+def test_parse_github_asset_digest_sha256():
+    payload = {
+        "tag_name": "v9.9.9",
+        "assets": [
+            {"name": "DocFlow-desktop-9.9.9.zip", "browser_download_url": "https://x/DocFlow-desktop-9.9.9.zip",
+             "size": 123, "digest": "sha256:" + "a" * 64},
+            {"name": "other.exe", "browser_download_url": "https://x/other.exe"},
+        ],
+    }
+    out = updater._parse_release_payload(payload, "https://github.com/x/y/releases/latest")
+    z = next(a for a in out["assets"] if a["name"].endswith(".zip"))
+    assert z["sha256"] == "a" * 64
+    assert out["recommended_asset"]["name"] == "DocFlow-desktop-9.9.9.zip"
+
+
+def test_app_update_unsupported_when_not_frozen(client, monkeypatch):
+    monkeypatch.setattr(config, "IS_FROZEN", False)
+    updater._reset_update_state()
+    r = updater.start_update()
+    assert r["supported"] is False and r["state"] == "idle"
+    got = client.get("/api/system/update/progress").json()
+    assert got["supported"] is False
+    started = client.post("/api/system/update/start").json()
+    assert started["supported"] is False
+
+
+def _enable_fake_frozen(monkeypatch, status_payload):
+    monkeypatch.setattr(config, "IS_FROZEN", True)
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+    monkeypatch.setattr(updater, "get_status", lambda: status_payload)
+    updater._reset_update_state()
+
+
+def test_app_update_aborts_on_sha256_mismatch(monkeypatch):
+    asset = {"name": "DocFlow-9.9.9.zip", "download_url": "https://x/DocFlow-9.9.9.zip",
+             "size": 5, "sha256": "0" * 64}
+    _enable_fake_frozen(monkeypatch, {"has_update": True, "latest_version": "9.9.9", "assets": [asset]})
+    launched: list = []
+
+    def fake_download(url, dest, total_hint=0, chunk_size=0):
+        dest.write_bytes(b"hello")
+        updater._set_update(received=5)
+        return 5, ""
+
+    monkeypatch.setattr(updater, "_download_to_file", fake_download)
+    monkeypatch.setattr(updater, "_launch_script", lambda s: launched.append(s))
+    monkeypatch.setattr(updater, "_exit_process", lambda: launched.append("exit"))
+    updater.start_update()
+    updater._update_thread.join(timeout=5)
+    snap = updater.update_progress()
+    assert snap["state"] == "error" and "SHA256" in snap["message"]
+    assert launched == []
+    assert not (config.BASE_DIR / "updates" / "DocFlow-9.9.9.zip").exists()
+    assert not (config.BASE_DIR / "updates" / "DocFlow-9.9.9.zip.part").exists()
+
+
+def test_app_update_downloads_generates_script_and_exits(monkeypatch, tmp_path):
+    import hashlib
+
+    payload = b"PK\x03\x04fake-zip-content"
+    sha = hashlib.sha256(payload).hexdigest()
+    asset = {"name": "DocFlow-9.9.9.zip", "download_url": "https://x/DocFlow-9.9.9.zip",
+             "size": len(payload), "sha256": sha}
+    _enable_fake_frozen(monkeypatch, {"has_update": True, "latest_version": "9.9.9", "assets": [asset]})
+    app_dir = tmp_path / "DocFlowApp"
+    app_dir.mkdir()
+    launched: list = []
+    exited: list = []
+
+    def fake_download(url, dest, total_hint=0, chunk_size=0):
+        dest.write_bytes(payload)
+        updater._set_update(received=len(payload))
+        return len(payload), ""
+
+    monkeypatch.setattr(updater, "_download_to_file", fake_download)
+    monkeypatch.setattr(updater, "_app_dir", lambda: app_dir)
+    monkeypatch.setattr(updater, "_exe_name", lambda: "DocFlow.exe")
+    monkeypatch.setattr(updater, "_launch_script", lambda s: launched.append(s))
+    monkeypatch.setattr(updater, "_exit_process", lambda: exited.append(True))
+    updater.start_update()
+    updater._update_thread.join(timeout=5)
+    snap = updater.update_progress()
+    assert snap["state"] == "applying" and snap["error"] == ""
+    assert snap["received"] == len(payload) and snap["total"] == len(payload)
+    zip_path = config.BASE_DIR / "updates" / "DocFlow-9.9.9.zip"
+    assert zip_path.exists() and zip_path.read_bytes() == payload
+    assert exited == [True] and len(launched) == 1
+    script = launched[0]
+    assert script.exists() and script.suffix == ".cmd"
+    content = script.read_text(encoding="utf-8")
+    for kw in ("tasklist", "move \"%APP_DIR%\" \"%OLD_DIR%\"", "Expand-Archive",
+               "start \"\" \"%APP_DIR%\\%EXE_NAME%\"", "rmdir /s /q \"%OLD_DIR%\""):
+        assert kw in content, f"更新脚本缺少关键步骤: {kw}"
+    assert str(zip_path) in content
+    assert str(app_dir) in content
+    updater._reset_update_state()

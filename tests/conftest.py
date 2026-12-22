@@ -83,12 +83,13 @@ def _clean_docs(db, initialized_db):
     Base.metadata.create_all(bind=engine)
     from backend.models import (
         Bundle, BundleItem, Company, ConfigSnapshot, DocRequirement, Document, DocumentField, DocumentSample,
-        DocumentText, FieldDefinition, Ledger, LedgerRow, LearnCorrection, NamingPattern, OperationLog,
-        ProcessingItem, ProcessingJob, QueueControl, RecognitionRun, RecycleItem, ReconDiff, ReconRun,
-        RecognitionTemplate, WorkspaceTodoState,
+        DocumentText, ExternalDetail, FieldDefinition, Ledger, LedgerRow, LearnCorrection, NamingPattern,
+        OperationLog, ProcessingItem, ProcessingJob, QueueControl, RecognitionRun, RecycleItem, ReconDiff,
+        ReconRun, ReconUrge, RecognitionTemplate, WorkspaceTodoState,
     )
 
-    for m in (WorkspaceTodoState, BundleItem, Bundle, Company, ConfigSnapshot, ReconDiff, ReconRun,
+    for m in (WorkspaceTodoState, ExternalDetail, ReconUrge, BundleItem, Bundle, Company, ConfigSnapshot,
+              ReconDiff, ReconRun,
               RecognitionRun, DocumentField, DocumentText, Document, ProcessingItem, OperationLog,
               ProcessingJob, RecycleItem, LedgerRow, Ledger, LearnCorrection,
               DocumentSample, RecognitionTemplate, NamingPattern, DocRequirement, FieldDefinition):

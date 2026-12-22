@@ -17,7 +17,8 @@ from backend.services.archive import log_operation, move_file, os_remove, place_
 from backend.services.classifier import classify
 from backend.services.fingerprint import fingerprint as make_fp
 from backend.services.naming import render_name, render_path
-from backend.services.parser import get_file_type, page_at, parse_file
+from backend.services.parser import ParseResult, get_file_type, page_at, parse_file
+from backend.services import rules as rules_service
 from backend.services.pipeline import _is_stable, _iter_candidates, _mime, pipeline
 from backend.services.seal import check as seal_check
 from backend.services.undo import UndoError, undo_document
@@ -25,6 +26,28 @@ from backend.utils.fs import safe_filename, safe_join, unique_filename
 from backend.utils.logger import get_logger
 
 logger = get_logger("dry_run")
+
+
+def _apply_ledger_fields(db: Session, doc_type: str, values: dict, evidence: dict) -> dict | None:
+    """与真实流程同口径：合同/协议命中台账时用台账字段覆盖不一致的取值（原地改 values/evidence）。"""
+    if not doc_type:
+        return None
+    try:
+        from backend.services.reconciliation import ledger_overrides, match_ledger_for_doc
+
+        hit = match_ledger_for_doc(db, values, doc_type)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("预演台账比对失败（忽略）: %s", exc)
+        return None
+    if not hit:
+        return None
+    applied: list[str] = []
+    for ov in ledger_overrides(hit, values):
+        values[ov["name"]] = (ov["value"], 0.95)
+        evidence[ov["name"]] = dict(ov["evidence"])
+        applied.append(ov["name"])
+    return {"matched": True, "row_id": hit["row_id"], "ledger_id": hit["ledger_id"],
+            "method": hit["method"], "score": hit["score"], "applied": applied}
 
 
 def _unique_planned(directory: Path, name: str, reserved: set[Path]) -> Path:
@@ -102,17 +125,26 @@ def _analyze_file(db: Session, p: Path, now: datetime,
     confidence = 0.0
     rule_hits: list[dict] = []
     memory_info: dict = {}
+    ledger_info: dict | None = None
 
     if not duplicate_of:
         try:
-            parsed = parse_file(p)
+            # 与真实流程同一口径：先清洗文件名，再看是否命中直达规则（命中即不解析/OCR）
+            probe_name = rules_service.apply_filename_rules(db, p.name)
+            direct = rules_service.match_direct_rule(db, probe_name)
+            direct_ok = bool(direct and direct.confidence >= settings.AUTO_ARCHIVE_THRESHOLD)
+            if direct_ok:
+                parsed = ParseResult(text="", pages=0, ocr_used=False, warnings=[],
+                                     page_starts=[], needs_review=False)
+            else:
+                parsed = parse_file(p)
             parsed_warnings = list(parsed.warnings or [])
             needs_review = bool(parsed.needs_review)
-            extracted = fields_service.extract(p.name, parsed.text, db=db)
-            cls = classify(db, p.name, parsed.text, extracted.values)
+            extracted = fields_service.extract(probe_name, parsed.text, db=db)
+            cls = classify(db, probe_name, parsed.text, extracted.values)
             doc_type = cls.document_type
             if doc_type:
-                extracted = fields_service.extract(p.name, parsed.text, db=db, document_type=doc_type)
+                extracted = fields_service.extract(probe_name, parsed.text, db=db, document_type=doc_type)
             extracted_values = dict(extracted.values)
             for fname, ev in (extracted.evidence or {}).items():
                 item_ev = dict(ev or {})
@@ -129,9 +161,11 @@ def _analyze_file(db: Session, p: Path, now: datetime,
             for fname, (val, conf) in (cls.ai_fields or {}).items():
                 if fname not in extracted_values:
                     extracted_values[fname] = (str(val), float(conf))
+            if not direct_ok:
+                ledger_info = _apply_ledger_fields(db, doc_type, extracted_values, extracted_evidence)
             from backend.services import field_defs
 
-            field_issues = field_defs.validate_fields(
+            field_issues = [] if direct_ok else field_defs.validate_fields(
                 db, doc_type, extracted_values, target_status="archived", evidences=extracted_evidence,
             )
             if field_issues:
@@ -140,17 +174,21 @@ def _analyze_file(db: Session, p: Path, now: datetime,
                     if issue["message"] not in parsed_warnings:
                         parsed_warnings.append(issue["message"])
         except Exception as exc:  # noqa: BLE001
+            probe_name = p.name
             parse_error = str(exc)[:200]
             needs_review = True
+    else:
+        probe_name = rules_service.apply_filename_rules(db, p.name)
 
-    # 3. 命名与路径计算 + 冲突探测
+    # 3. 命名与路径计算 + 冲突探测（兜底原名用清洗后的名字，与 archive_auto 一致）
+    probe_stem = Path(probe_name).stem or p.stem
     choice = naming.resolve_choice(db, doc_type)
     suggested_name = render_name(choice.pattern, extracted_values, p.suffix, doc_type,
-                                 category_path, now, p.stem)
+                                 category_path, now, probe_stem)
     segments = render_path(settings.ARCHIVE_TEMPLATE, extracted_values, doc_type,
-                           category_path, now, p.stem)
+                           category_path, now, probe_stem)
     explain_items = naming.explain(choice.pattern, extracted_values, doc_type,
-                                   category_path, now, p.stem)
+                                   category_path, now, probe_stem)
 
     target_dir = Path(settings.document_root, *segments)
     raw_target = target_dir / suggested_name
@@ -193,7 +231,8 @@ def _analyze_file(db: Session, p: Path, now: datetime,
             "confidence": round(float(conf), 2),
             "page": ev.get("page"),
             "snippet": ev.get("snippet", ""),
-            "where": ev.get("where", ""),
+            "where": ev.get("where", "") or ("ledger" if ev.get("source") == "ledger" else ""),
+            "source": ev.get("source", ""),
         })
 
     return {
@@ -227,6 +266,7 @@ def _analyze_file(db: Session, p: Path, now: datetime,
             "fields": evidence_fields,
             "rule_hits": rule_hits[:3],
             "memory": memory_info,
+            "ledger": ledger_info,
             "naming_explain": explain_items,
         },
     }
@@ -261,19 +301,20 @@ def preview_dir(db: Session, source_dir: str | None = None, recursive: bool = Tr
 
 
 def _target_for_confirm(db: Session, src: Path, item: DryRunConfirmItem, now: datetime,
-                        extracted_values: dict) -> tuple[Path, list[str]]:
+                        extracted_values: dict, original_stem: str | None = None) -> tuple[Path, list[str]]:
     cat = db.get(Category, item.category_id) if item.category_id else None
     if item.category_id and cat is None:
         raise ValueError("归档分类已不存在，请重新预演")
     cat_path = cat.path if cat else ""
     dtype = (item.document_type or "").strip()
     ext = src.suffix
-    segments = render_path(settings.ARCHIVE_TEMPLATE, extracted_values, dtype, cat_path, now, src.stem)
+    stem = original_stem or src.stem
+    segments = render_path(settings.ARCHIVE_TEMPLATE, extracted_values, dtype, cat_path, now, stem)
     if item.filename and item.filename.strip():
         fname = safe_filename(item.filename.strip(), ext)
     else:
         choice = naming.resolve_choice(db, dtype)
-        fname = render_name(choice.pattern, extracted_values, ext, dtype, cat_path, now, src.stem)
+        fname = render_name(choice.pattern, extracted_values, ext, dtype, cat_path, now, stem)
     target_dir = safe_join(settings.document_root, *segments) if segments else settings.document_root.resolve()
     return target_dir / fname, segments
 
@@ -283,10 +324,17 @@ def preview_target(db: Session, item: DryRunConfirmItem) -> dict:
     if not src.is_file() or sha256_file(src) != item.source_sha256:
         raise ValueError("源文件已变化，请重新预演")
     parsed = parse_file(src)
-    extracted = fields_service.extract(src.name, parsed.text, db=db, document_type=(item.document_type or "").strip())
-    cls = classify(db, src.name, parsed.text, extracted.values)
+    probe_name = rules_service.apply_filename_rules(db, src.name)
+    extracted = fields_service.extract(probe_name, parsed.text, db=db, document_type=(item.document_type or "").strip())
+    cls = classify(db, probe_name, parsed.text, extracted.values)
+    dtype_pt = (item.document_type or "").strip() or cls.document_type
+    if dtype_pt:
+        extracted = fields_service.extract(probe_name, parsed.text, db=db, document_type=dtype_pt)
     values = {**cls.ai_fields, **extracted.values}
-    target, _ = _target_for_confirm(db, src, item, datetime.now(), values)
+    ev_pt = {k: dict(v or {}) for k, v in (extracted.evidence or {}).items()}
+    _apply_ledger_fields(db, dtype_pt, values, ev_pt)
+    target, _ = _target_for_confirm(db, src, item, datetime.now(), values,
+                                    original_stem=Path(probe_name).stem)
     return {"target_path": str(target), "transfer_mode": "copy" if should_preserve_source(src) else "move"}
 
 
@@ -370,16 +418,34 @@ def confirm_batch(db: Session, source_dir: str | None, items: list[DryRunConfirm
             continue
 
         try:
-            parsed = parse_file(src)
-            extracted = fields_service.extract(src.name, parsed.text, db=db)
-            cls = classify(db, src.name, parsed.text, extracted.values)
+            probe_name = rules_service.apply_filename_rules(db, src.name)
+            direct = rules_service.match_direct_rule(db, probe_name)
+            direct_ok = bool(action == "archive" and direct
+                             and direct.confidence >= settings.AUTO_ARCHIVE_THRESHOLD)
+            if direct_ok:
+                parsed = ParseResult(text="", pages=0, ocr_used=False, warnings=[],
+                                     page_starts=[], needs_review=False)
+            else:
+                parsed = parse_file(src)
+            extracted = fields_service.extract(probe_name, parsed.text, db=db)
+            cls = classify(db, probe_name, parsed.text, extracted.values)
             dtype = (item.document_type or "").strip() or cls.document_type
             if dtype:
-                extracted = fields_service.extract(src.name, parsed.text, db=db, document_type=dtype)
+                extracted = fields_service.extract(probe_name, parsed.text, db=db, document_type=dtype)
             extracted_values = dict(extracted.values)
+            ev_map: dict[str, dict] = {}
+            for fname, ev in (extracted.evidence or {}).items():
+                item_ev = dict(ev or {})
+                if item_ev.get("where") == "text":
+                    pg = page_at(parsed.page_starts, item_ev.get("start", -1))
+                    if pg:
+                        item_ev["page"] = pg
+                ev_map[fname] = item_ev
             for fname, (val, conf) in (cls.ai_fields or {}).items():
                 if fname not in extracted_values:
                     extracted_values[fname] = (str(val), float(conf))
+            ledger_info = (_apply_ledger_fields(db, dtype, extracted_values, ev_map)
+                           if not direct_ok else None)
         except Exception as exc:  # noqa: BLE001
             errors.append({"source_path": str(src), "error": f"解析失败: {exc}"})
             cnt_failed += 1
@@ -393,7 +459,8 @@ def confirm_batch(db: Session, source_dir: str | None, items: list[DryRunConfirm
         segments: list[str] = []
         if action == "archive":
             try:
-                dst, segments = _target_for_confirm(db, src, item, now, extracted_values)
+                dst, segments = _target_for_confirm(db, src, item, now, extracted_values,
+                                                    original_stem=Path(probe_name).stem)
             except ValueError as exc:
                 errors.append({"source_path": str(src), "error": str(exc)})
                 cnt_failed += 1
@@ -431,7 +498,7 @@ def confirm_batch(db: Session, source_dir: str | None, items: list[DryRunConfirm
             title=src.stem,
             suggested_category_id=cat_id,
             confidence=cls.confidence,
-            confidence_detail=cls.detail,
+            confidence_detail=({**dict(cls.detail or {}), **({"ledger": ledger_info} if ledger_info else {})}),
             parse_warnings=list(parsed.warnings or []),
             has_seal=seal_check(src, ftype),
             status=STATUS_NEED_REVIEW,
@@ -441,18 +508,12 @@ def confirm_batch(db: Session, source_dir: str | None, items: list[DryRunConfirm
         db.add(doc)
         db.flush()
         db.merge(DocumentText(document_id=doc.id, text=parsed.text, text_spaced=space_cjk(parsed.text)))
-        for fname, (val, conf) in extracted.values.items():
-            ev = dict((extracted.evidence or {}).get(fname) or {})
-            if ev.get("where") == "text":
-                pg = page_at(parsed.page_starts, ev.get("start", -1))
-                if pg:
-                    ev["page"] = pg
+        ai_extra = {k for k in (cls.ai_fields or {}) if k not in extracted.values}
+        for fname, (val, conf) in extracted_values.items():
+            ev = dict(ev_map.get(fname) or {})
+            source = "ledger" if ev.get("source") == "ledger" else ("ai" if fname in ai_extra else "rule")
             db.add(DocumentField(document_id=doc.id, name=fname, value=str(val)[:500],
-                                 source="rule", confidence=float(conf), evidence=ev))
-        for fname, (val, conf) in (cls.ai_fields or {}).items():
-            if fname not in extracted.values:
-                db.add(DocumentField(document_id=doc.id, name=fname, value=str(val)[:500],
-                                     source="ai", confidence=float(conf), evidence={}))
+                                 source=source, confidence=float(conf), evidence=ev))
 
         log_operation(db, "import", document_id=doc.id, old_path=str(src), new_path=str(src),
                       detail=f"预演批次 #{job.id}")

@@ -7,6 +7,7 @@ import PreviewDialog from '../components/PreviewDialog.vue'
 
 const items = ref<any[]>([])
 const loading = ref(false)
+const selected = ref<any[]>([])
 const previewOpen = ref(false)
 const previewId = ref<number | null>(null)
 const ids = computed(() => items.value.map((i) => i.document_id).filter(Boolean))
@@ -58,6 +59,29 @@ async function empty() {
   load()
 }
 
+async function batchRestore() {
+  const ids2 = selected.value.map((r) => r.id)
+  if (!ids2.length) return
+  const r: any = await http.post('/recycle/batch-restore', { item_ids: ids2 })
+  const ok = r.done?.length || 0
+  if (r.errors?.length) ElMessage.warning(`已恢复 ${ok} 项，${r.errors.length} 项失败：${r.errors[0].error}`)
+  else ElMessage.success(`已恢复 ${ok} 项`)
+  selected.value = []
+  load()
+}
+
+async function batchPurge() {
+  const ids2 = selected.value.map((r) => r.id)
+  if (!ids2.length) return
+  await ElMessageBox.confirm(`彻底删除选中的 ${ids2.length} 项？此操作不可恢复！`, '危险', { type: 'error' })
+  const r: any = await http.post('/recycle/batch-purge', { item_ids: ids2, confirm: true })
+  const ok = r.done?.length || 0
+  if (r.errors?.length) ElMessage.warning(`已彻底删除 ${ok} 项，${r.errors.length} 项保留：${r.errors[0].error}`)
+  else ElMessage.success(`已彻底删除 ${ok} 项`)
+  selected.value = []
+  load()
+}
+
 function openPreview(it: any) {
   if (!it.document_id) { ElMessage.info('该文件没有对应记录，无法预览'); return }
   previewId.value = it.document_id
@@ -71,13 +95,16 @@ onActivated(load)
 <template>
   <el-card v-loading="loading">
     <div class="toolbar" style="margin-bottom: 10px">
+      <el-button type="primary" plain :disabled="!selected.length" @click="batchRestore">批量恢复（{{ selected.length }}）</el-button>
+      <el-button type="danger" plain :disabled="!selected.length" @click="batchPurge">批量彻底删除（{{ selected.length }}）</el-button>
       <el-button type="danger" :disabled="!items.length" @click="empty">清空回收站</el-button>
       <span class="muted hint">已移入回收站的文档不在文档库显示；恢复后回到原位置与原状态，到期由后台自动清理（保留期在「设置 → 目录与归档」调整，0 = 永不自动删）</span>
       <div class="grow" />
       <el-button size="small" @click="load">刷新</el-button>
     </div>
 
-    <el-table :data="items" size="small" @row-dblclick="openPreview">
+    <el-table :data="items" size="small" @row-dblclick="openPreview" @selection-change="(v: any[]) => (selected = v)">
+      <el-table-column type="selection" width="40" />
       <el-table-column label="文件" min-width="260">
         <template #default="{ row }">
           <div class="name-row" @click="openPreview(row)">

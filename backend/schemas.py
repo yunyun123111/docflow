@@ -53,6 +53,15 @@ class BatchIds(BaseModel):
     ids: list[int]
 
 
+class RecycleBatchRequest(BaseModel):
+    item_ids: list[int]
+
+
+class RecycleBatchPurgeRequest(BaseModel):
+    item_ids: list[int]
+    confirm: bool = False
+
+
 class BatchApproveRequest(BaseModel):
     ids: list[int]
     category_id: int | None = None
@@ -74,6 +83,32 @@ class BatchDeleteRequest(BaseModel):
 class ExportZipRequest(BaseModel):
     ids: list[int]
     zip_name: str = "导出文档"
+
+
+class RelocateRequest(BaseModel):
+    search_roots: list[str] | None = None
+    by_hash: bool = False
+    dry_run: bool = False
+
+
+class LedgerConfigRequest(BaseModel):
+    enabled: bool | None = None
+    name: str | None = None
+    sheet_map: dict | None = None
+    column_map: dict | None = None
+
+
+class LedgerMatchTestRequest(BaseModel):
+    contract_no: str = ""
+    customer: str = ""
+    amount: float | None = None
+    features: dict | None = None
+
+
+class UrgeRequest(BaseModel):
+    contract_no: str
+    role: str = ""
+    note: str = ""
 
 
 class ProcessRequest(BaseModel):
@@ -123,8 +158,12 @@ class RuleIn(BaseModel):
 
 class FilenameRuleIn(BaseModel):
     name: str
+    kind: str = "clean"            # clean=清洗文件名 | direct=文件名直达分类（跳过 OCR/AI）
     regex: str
     replacement: str = ""
+    category_id: int | None = None
+    document_type: str = ""
+    confidence: float | None = None
     priority: int = 100
     enabled: bool = True
 
@@ -139,6 +178,11 @@ class RenameTemplateIn(BaseModel):
 class SimulateRequest(BaseModel):
     filename: str = ""
     text: str = ""
+
+
+class HistorySimulateRequest(BaseModel):
+    limit: int = 200
+    statuses: list[str] | None = None
 
 
 class SettingsIn(BaseModel):

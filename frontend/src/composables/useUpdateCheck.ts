@@ -33,6 +33,8 @@ export interface UpdateStatus {
   checked_at: string
   cached: boolean
   error: string
+  /** 是否支持应用内下载并替换（仅打包后的 Windows 桌面版为 true） */
+  app_update_supported?: boolean
 }
 
 const updateInfo = ref<UpdateStatus | null>(null)

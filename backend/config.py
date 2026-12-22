@@ -20,7 +20,17 @@ RES_DIR = Path(str(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent.
 # BASE_DIR：可写数据根。打包后落在 %LOCALAPPDATA%\DocFlow，换 exe 不丢数据、不需要管理员权限
 _HOME = RES_DIR if not IS_FROZEN else Path(os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA') or str(Path.home())) / 'DocFlow'
 BASE_DIR = Path(os.environ.get('DOCFLOW_HOME') or str(_HOME))
-VERSION = '2.7.3'
+VERSION = '2.9.0'
+
+# 归档结构模板预设（沿用旧版 5 个内置建议的语义，占位符映射为 DocFlow 命名契约支持的写法）
+# 只供设置页一键选择；实际生效值仍写入 ARCHIVE_TEMPLATE，可自由改成自定义模板。
+ARCHIVE_TEMPLATE_PRESETS: list[dict] = [
+    {"label": "类别 / 年 / 月（默认）", "value": "{category}/{year}/{month}"},
+    {"label": "类别 / 公司 / 合同号", "value": "{category}/{company}/{contract_no}"},
+    {"label": "类别 / 合同号 / 日期", "value": "{category}/{contract_no}/{date}"},
+    {"label": "类别 / 合同号", "value": "{category}/{contract_no}"},
+    {"label": "类别 / 单据类型 / 年", "value": "{category}/{type}/{year}"},
+]
 _COMPANY_SPLIT_RE = re.compile(r"[,，、;；\r\n]+")
 
 
@@ -45,6 +55,7 @@ class Settings(BaseSettings):
     ACCESS_PASSWORD: str = ""
     SESSION_TTL_HOURS: int = 168
     MAX_UPLOAD_MB: int = 200
+    MAINTENANCE_LOCK_TIMEOUT: float = 8.0                         # 整库操作等正在进行的请求让路的最长秒数，超时 409
 
     # 数据库与目录
     DATABASE_URL: str = f"sqlite:///{BASE_DIR / 'data' / 'app.db'}"
@@ -102,6 +113,10 @@ class Settings(BaseSettings):
     OCR_DPI: int = 300                                    # 渲染扫描页的分辨率；144dpi 对小字合同不够
     OCR_MIN_SCORE: float = 0.3                            # 低于此置信度的行当噪声丢弃
     OCR_WARN_SCORE: float = 0.6                           # 整页平均低于此值 → 告警「识别质量差」
+    OCR_PROVIDER: str = "rapidocr"                        # OCR 引擎：内置 rapidocr；paddle/xiaomi 预留
+    OCR_CLEAN_ENABLED: bool = True                        # OCR 文本二次清洗（数字纠错/日期统一/公司名模糊归一）
+    OCR_KIE_ENABLED: bool = False                         # 视觉 KIE 兜底（需同时开启 AI；默认关闭，按量计费）
+    OCR_KIE_MIN_SCORE: float = 0.7                        # 合同编号/金额置信度低于此值且 OCR 质量差时触发 KIE
 
     # AI（OpenAI 兼容）
     AI_ENABLED: bool = False

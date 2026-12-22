@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { onActivated, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import http, { desktop } from '../api/client'
 import SelfCheckPanel from '../components/SelfCheckPanel.vue'
@@ -13,6 +13,11 @@ import { fmtTime } from '../utils/format'
 const router = useRouter()
 
 const s = ref<any>(null)
+// 归档预设以后端返回为准（/api/settings → archive_template_presets），拿不到时回退前端内置
+const archivePresets = computed(() => {
+  const list = s.value?.archive_template_presets
+  return Array.isArray(list) && list.length ? list : ARCHIVE_PRESETS
+})
 const tab = ref('dirs')
 const saving = ref(false)
 const aiTesting = ref(false)
@@ -315,7 +320,7 @@ onActivated(load)
           </div>
           <el-form-item label="归档结构模板">
             <TemplateField v-model="s.archive_template" mode="path"
-                           :presets="ARCHIVE_PRESETS" :tokens="ARCHIVE_TOKENS" />
+                           :presets="archivePresets" :tokens="ARCHIVE_TOKENS" />
           </el-form-item>
           <el-form-item label="默认重命名模板">
             <TemplateField v-model="s.rename_template" mode="name"

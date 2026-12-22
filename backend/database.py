@@ -230,6 +230,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("documents", "duplicate_previous_status", "VARCHAR(20) NOT NULL DEFAULT ''"),
     ("recon_runs", "source", "VARCHAR(12) NOT NULL DEFAULT 'ledger'"),
     ("recon_runs", "as_of", "VARCHAR(10) NOT NULL DEFAULT ''"),
+    ("recon_runs", "changes", "JSON"),
     ("recycle_items", "prev_status", "VARCHAR(20) NOT NULL DEFAULT ''"),
     # 格式样本从「只有精确指纹」升级成「版式记忆」：多存三层特征，老样本先留空，
     # 由 /api/memory/samples/backfill 重新解析补上（解析要走 OCR，不该拖慢启动）。
@@ -246,6 +247,12 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     # 业务包/合同账期（天）：空表示沿用台账或系统默认账期
     ("bundles", "term_days", "INTEGER"),
     ("ledgers", "is_current", "BOOLEAN NOT NULL DEFAULT 1"),
+    # 台账数据源管理：启停 / 手工列映射 / 内容哈希判重 / 原名 / 更新时间
+    ("ledgers", "enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+    ("ledgers", "column_map", "JSON"),
+    ("ledgers", "file_hash", "VARCHAR(64) NOT NULL DEFAULT ''"),
+    ("ledgers", "original_filename", "VARCHAR(255) NOT NULL DEFAULT ''"),
+    ("ledgers", "updated_at", "DATETIME"),
     ("ledger_rows", "business_line", "VARCHAR(200) NOT NULL DEFAULT ''"),
     ("ledger_rows", "features", "JSON"),
     ("bundles", "business_line", "VARCHAR(200) NOT NULL DEFAULT ''"),
@@ -254,6 +261,11 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("bundle_items", "match_score", "FLOAT"),
     ("bundle_items", "matched_features", "JSON"),
     ("bundle_items", "match_evidence", "JSON"),
+    # 文件名规则从「只会清洗」扩成「清洗 + 直达分类」共用一张表
+    ("filename_rules", "kind", "VARCHAR(12) NOT NULL DEFAULT 'clean'"),
+    ("filename_rules", "category_id", "INTEGER"),
+    ("filename_rules", "document_type", "VARCHAR(120) NOT NULL DEFAULT ''"),
+    ("filename_rules", "confidence", "FLOAT"),
 ]
 
 

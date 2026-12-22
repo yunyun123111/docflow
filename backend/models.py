@@ -94,12 +94,20 @@ class NamingPattern(Base):
 
 
 class FilenameRule(Base):
-    """文件名清洗规则：入库/重命名前对原名做 regex 替换。"""
+    """文件名规则，两种类型共用一张表（同一优先级池，先命中先得）：
+
+    - clean：清洗规则。入库识别前对文件名主体做 regex 替换（副本、(1) 之类）。
+    - direct：直达规则。文件名命中 regex → 直接判为 document_type / 分类，跳过解析 OCR 与 AI。
+    """
     __tablename__ = "filename_rules"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(120))
+    kind: Mapped[str] = mapped_column(String(12), default="clean")        # clean | direct
     regex: Mapped[str] = mapped_column(String(300))
     replacement: Mapped[str] = mapped_column(String(300), default="")
+    category_id: Mapped[int | None] = mapped_column(Integer)              # direct：目标分类（可空）
+    document_type: Mapped[str] = mapped_column(String(120), default="")   # direct：单据类型（可空）
+    confidence: Mapped[float | None] = mapped_column(Float)               # direct：置信度，空=0.99
     priority: Mapped[int] = mapped_column(Integer, default=100)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
 
@@ -341,9 +349,14 @@ class Ledger(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(255))
     path: Mapped[str] = mapped_column(String(1024))
-    sheet_map: Mapped[dict | None] = mapped_column(JSON)     # {"contract":"合同台账",...} 自动探测可覆盖
+    sheet_map: Mapped[dict | None] = mapped_column(JSON)     # {"合同台账":"contract",...} 自动探测可覆盖
+    column_map: Mapped[dict | None] = mapped_column(JSON)    # {sheet: {字段key: 表头文本}} 手工列映射
     is_current: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)  # 默认对账只用启用的台账
+    file_hash: Mapped[str] = mapped_column(String(64), default="")            # 上传文件 sha256，判重
+    original_filename: Mapped[str] = mapped_column(String(255), default="")   # 上传时的原始文件名
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
     rows: Mapped[list["LedgerRow"]] = relationship(cascade="all, delete-orphan")
 
 
@@ -375,6 +388,7 @@ class ReconRun(Base):
     total_rows: Mapped[int] = mapped_column(Integer, default=0)
     total_docs: Mapped[int] = mapped_column(Integer, default=0)
     counts: Mapped[dict | None] = mapped_column(JSON)        # diff type -> count
+    changes: Mapped[dict | None] = mapped_column(JSON)       # 与上一期差异 key 对比：{new, gone, new_count, gone_count, by_contract, ack}
     message: Mapped[str] = mapped_column(Text, default="")
     started_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -397,6 +411,31 @@ class ReconDiff(Base):
     detail: Mapped[dict | None] = mapped_column(JSON)
     resolved: Mapped[bool] = mapped_column(Boolean, default=False)
     resolution_note: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class ReconUrge(Base):
+    """缺件催办记录：按合同聚合看催了几次、最近一次备注。"""
+    __tablename__ = "recon_urges"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    contract_no: Mapped[str] = mapped_column(String(120), default="", index=True)
+    role: Mapped[str] = mapped_column(String(120), default="")
+    note: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class ExternalDetail(Base):
+    """外部明细（银行流水/开票明细等）批次行：只读参考，不参与差异判定。"""
+    __tablename__ = "external_details"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    batch_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    sheet: Mapped[str] = mapped_column(String(120), default="")
+    contract_no: Mapped[str] = mapped_column(String(120), default="", index=True)
+    customer: Mapped[str] = mapped_column(String(200), default="")
+    amount: Mapped[float | None] = mapped_column(Float)
+    biz_date: Mapped[str] = mapped_column(String(32), default="")
+    summary: Mapped[str] = mapped_column(String(500), default="")
+    raw: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 

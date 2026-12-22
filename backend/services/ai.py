@@ -71,16 +71,21 @@ def _retryable(exc: Exception) -> bool:
 
 
 def _chat(prompt: str, max_tokens: int = 0, system: str = "") -> str:
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
+    return _chat_messages(messages, max_tokens=max_tokens)
+
+
+def _chat_messages(messages: list, max_tokens: int = 0) -> str:
+    """OpenAI 兼容 chat/completions：messages 支持纯文本或多模态 content 列表。"""
     import httpx
 
     url = settings.AI_BASE_URL.rstrip("/") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
     if settings.AI_API_KEY:
         headers["Authorization"] = f"Bearer {settings.AI_API_KEY}"
-    messages = []
-    if system:
-        messages.append({"role": "system", "content": system})
-    messages.append({"role": "user", "content": prompt})
     payload = {
         "model": settings.AI_MODEL,
         "messages": messages,
@@ -134,6 +139,98 @@ def classify(text: str, filename: str) -> dict | None:
             return data
         except Exception as e:  # noqa: BLE001
             logger.warning("AI 调用失败(第 %s 次): %s", attempt + 1, e)
+            if not getattr(e, "retryable", True):
+                break
+    return None
+
+
+# ---------------- 视觉 KIE：把图片直接交给多模态模型抽字段 ----------------
+
+def _image_mime(data: bytes) -> str:
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return "image/jpeg"
+
+
+def _num_from_text(raw) -> float | None:
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    s = re.sub(r"[^\d.\-]", "", str(raw or "").replace(",", "").replace("，", ""))
+    try:
+        return float(s) if s not in ("", "-", ".", "-.") else None
+    except ValueError:
+        return None
+
+
+def _normalize_kie(data: dict, schema: dict | list | None) -> dict | None:
+    """兼容 {"fields": {...}} 与扁平 JSON 两种返回；按 schema 过滤并转换类型，置信度封顶 0.9。"""
+    if not isinstance(data, dict):
+        return None
+    raw_fields = data.get("fields") if isinstance(data.get("fields"), dict) else data
+    keys = list(schema.keys()) if isinstance(schema, dict) else list(schema or [])
+    out: dict = {}
+    for k in keys:
+        if k not in raw_fields:
+            continue
+        v = raw_fields.get(k)
+        if v is None:
+            continue
+        caster = schema.get(k) if isinstance(schema, dict) else str
+        if caster is float:
+            num = _num_from_text(v)
+            if num is not None:
+                out[k] = int(num) if float(num).is_integer() else num
+        else:
+            s = str(v).strip()
+            if s:
+                out[k] = s
+    if not out:
+        return None
+    try:
+        conf = float(data.get("confidence", 0.8) if data.get("confidence") is not None else 0.8)
+    except (TypeError, ValueError):
+        conf = 0.8
+    conf = max(0.0, min(0.9, conf))
+    return {"fields": out, "confidence": conf}
+
+
+def vision_extract(image_bytes: bytes, prompt: str, schema: dict | list | None = None,
+                   max_tokens: int = 0) -> dict | None:
+    """多模态字段抽取：OpenAI 兼容 image_url(base64) 调用。
+
+    前提 ai_enabled()；返回 {"fields": {...}, "confidence": <=0.9}；失败返回 None（调用方静默降级）。
+    """
+    if not ai_enabled() or not image_bytes:
+        return None
+    if len(image_bytes) > 15 * 1024 * 1024:
+        logger.warning("视觉 KIE 图片过大（%d 字节），跳过", len(image_bytes))
+        return None
+    import base64
+
+    data_url = f"data:{_image_mime(image_bytes)};base64,{base64.b64encode(image_bytes).decode('ascii')}"
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": data_url}},
+    ]}]
+    for attempt in range(1 + max(0, settings.AI_MAX_RETRIES)):
+        try:
+            raw = _chat_messages(messages, max_tokens=max_tokens)
+            m = _json_re.search(raw)
+            if not m:
+                raise ValueError("响应不含 JSON")
+            data = json.loads(m.group(0))
+            out = _normalize_kie(data, schema)
+            if out is None:
+                raise ValueError("未抽到任何有效字段")
+            return out
+        except Exception as e:  # noqa: BLE001
+            logger.warning("视觉 KIE 调用失败(第 %s 次): %s", attempt + 1, e)
             if not getattr(e, "retryable", True):
                 break
     return None

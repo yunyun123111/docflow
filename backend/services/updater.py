@@ -12,9 +12,14 @@
 """
 from __future__ import annotations
 
+import hashlib
 import html as html_lib
 import json
+import os
 import re
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -190,11 +195,17 @@ def _parse_release_payload(payload: Any, fallback_release_url: str) -> dict[str,
             dl = str(raw.get("browser_download_url") or "").strip()
             if not dl:
                 continue
+            digest = str(raw.get("digest") or "").strip().lower()
+            sha = ""
+            if digest.startswith("sha256:"):
+                sha = digest.split(":", 1)[1]
+            elif re.fullmatch(r"[0-9a-f]{64}", digest):
+                sha = digest
             assets.append({
                 "name": str(raw.get("name") or Path(dl).name),
                 "size": int(raw.get("size") or 0),
                 "download_url": dl,
-                "sha256": "",
+                "sha256": sha,
             })
         return {
             "latest_version": latest_ver,
@@ -278,6 +289,7 @@ def _decorate_result(raw: dict[str, Any], state: dict[str, Any], *, cached: bool
         "checked_at": str(raw.get("checked_at") or ""),
         "cached": cached,
         "error": str(raw.get("error") or ""),
+        "app_update_supported": is_update_supported(),
     }
 
 
@@ -307,6 +319,7 @@ def _idle_result(state: dict[str, Any], *, status: str = "idle") -> dict[str, An
         "checked_at": "",
         "cached": False,
         "error": "",
+        "app_update_supported": is_update_supported(),
     }
 
 
@@ -619,3 +632,229 @@ def reset_cache() -> None:
     with _LOCK:
         _cache = None
         _cache_ts = 0.0
+
+
+# ======================= 应用内更新（仅 Windows 打包桌面版） =======================
+
+_update_lock = threading.Lock()
+_update_thread: threading.Thread | None = None
+_update_state: dict[str, Any] = {
+    "state": "idle", "received": 0, "total": 0, "message": "", "version": "",
+    "error": "", "asset": "",
+}
+
+
+def is_update_supported() -> bool:
+    """应用内更新仅支持 Windows 冻结桌面版；源码/非 Windows 走「前往下载页」。"""
+    return bool(config.IS_FROZEN and sys.platform == "win32")
+
+
+def _updates_dir() -> Path:
+    return config.BASE_DIR / "updates"
+
+
+def _app_dir() -> Path:
+    """当前程序所在目录（更新脚本要整体改名替换的就是它）。"""
+    return Path(sys.executable).resolve().parent
+
+
+def _exe_name() -> str:
+    return Path(sys.executable).name or "DocFlow.exe"
+
+
+def pick_update_asset(assets: list[dict[str, Any]] | None, recommended: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """选更新包：zip 整包优先（桌面版方便整体替换），其次推荐项，最后任一可下载资产。"""
+    cands = [a for a in (assets or []) if isinstance(a, dict) and str(a.get("download_url") or "").strip()]
+    zips = [a for a in cands if str(a.get("name") or "").lower().endswith(".zip")]
+    if zips:
+        zips.sort(key=lambda a: (1 if "desktop" in str(a.get("name") or "").lower() else 0,
+                                 int(a.get("size") or 0)), reverse=True)
+        return zips[0]
+    if isinstance(recommended, dict) and str(recommended.get("download_url") or "").strip():
+        return recommended
+    return cands[0] if cands else None
+
+
+def update_progress() -> dict[str, Any]:
+    with _update_lock:
+        snap = dict(_update_state)
+    snap["supported"] = is_update_supported()
+    return snap
+
+
+def _set_update(**kw: Any) -> None:
+    with _update_lock:
+        _update_state.update(kw)
+
+
+def _reset_update_state() -> None:
+    with _update_lock:
+        _update_state.update({"state": "idle", "received": 0, "total": 0, "message": "",
+                              "version": "", "error": "", "asset": ""})
+
+
+def _download_to_file(url: str, dest: Path, total_hint: int = 0, chunk_size: int = 256 * 1024) -> tuple[int, str]:
+    """流式下载到 dest，返回 (实际字节数, 响应头里的 sha256 摘要或空)。"""
+    headers = {"User-Agent": f"DocFlow/{config.VERSION}"}
+    received = 0
+    digest_header = ""
+    with httpx.stream("GET", url, timeout=httpx.Timeout(60.0, connect=15.0), follow_redirects=True,
+                      headers=headers) as resp:
+        resp.raise_for_status()
+        digest_header = str(resp.headers.get("x-checksum-sha256") or "").strip().lower()
+        cl = int(resp.headers.get("content-length") or 0)
+        total = cl or total_hint
+        if total and total != _update_state.get("total"):
+            _set_update(total=total)
+        with open(dest, "wb") as fh:
+            for chunk in resp.iter_bytes(chunk_size):
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                received += len(chunk)
+                _set_update(received=received)
+    return received, digest_header
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _script_dir_for(app_dir: Path) -> Path:
+    """脚本不能放在会被整体改名的 app_dir 里面（便携版数据目录可能就在内部）。"""
+    upd = _updates_dir().resolve()
+    try:
+        upd.relative_to(app_dir.resolve())
+        return Path(tempfile.gettempdir())
+    except ValueError:
+        return upd
+
+
+def build_update_script(zip_path: Path, app_dir: Path, exe_name: str = "DocFlow.exe",
+                        version: str = "", script_dir: Path | None = None) -> Path:
+    """生成更新脚本：等旧进程退出 → 现目录改名 *.old → 解压新包 → 启动新 exe → 清理 .old。"""
+    sdir = script_dir or _script_dir_for(app_dir)
+    sdir.mkdir(parents=True, exist_ok=True)
+    script = sdir / f"apply_update_{normalize_version(version) or 'new'}.cmd"
+    app = str(app_dir)
+    old = app + ".old"
+    zip_p = str(zip_path)
+    content = "\r\n".join([
+        "@echo off",
+        "chcp 65001 >nul",
+        "setlocal",
+        f'set "APP_DIR={app}"',
+        f'set "OLD_DIR={old}"',
+        f'set "ZIP_FILE={zip_p}"',
+        f'set "EXE_NAME={exe_name}"',
+        f"rem DocFlow {normalize_version(version) or ''} 应用内更新脚本",
+        "rem 1) 等待旧进程退出（最多约 60 秒）",
+        "set /a WAIT_COUNT=0",
+        ":wait_loop",
+        'tasklist /FI "IMAGENAME eq %EXE_NAME%" 2>nul | find /I "%EXE_NAME%" >nul',
+        "if not errorlevel 1 (",
+        "  set /a WAIT_COUNT+=1",
+        "  if %WAIT_COUNT% GEQ 60 goto do_update",
+        "  timeout /t 1 /nobreak >nul",
+        "  goto wait_loop",
+        ")",
+        ":do_update",
+        "rem 2) 现有目录改名 *.old",
+        'if exist "%OLD_DIR%" rmdir /s /q "%OLD_DIR%"',
+        'move "%APP_DIR%" "%OLD_DIR%"',
+        "rem 3) 解压新包到原目录",
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \'%ZIP_FILE%\' -DestinationPath \'%APP_DIR%\' -Force"',
+        "rem 4) 启动新版本",
+        'start "" "%APP_DIR%\\%EXE_NAME%"',
+        "rem 5) 清理旧目录",
+        "timeout /t 3 /nobreak >nul",
+        'if exist "%OLD_DIR%" rmdir /s /q "%OLD_DIR%"',
+        "endlocal",
+        "exit /b 0",
+        "",
+    ])
+    script.write_text(content, encoding="utf-8")
+    return script
+
+
+def _launch_script(script: Path) -> None:
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(["cmd.exe", "/c", str(script)], creationflags=flags, close_fds=True)
+
+
+def _exit_process() -> None:
+    """脚本已在后台等本进程退出：直接结束，由脚本改名并重启新版本。"""
+    os._exit(0)
+
+
+def _update_worker(asset: dict[str, Any], version: str) -> None:
+    zip_path: Path | None = None
+    try:
+        updates = _updates_dir()
+        updates.mkdir(parents=True, exist_ok=True)
+        name = f"DocFlow-{normalize_version(version) or 'new'}.zip"
+        zip_path = updates / name
+        part = zip_path.with_suffix(".zip.part")
+        part.unlink(missing_ok=True)
+        url = str(asset.get("download_url") or "")
+        expected_sha = str(asset.get("sha256") or "").strip().lower()
+        total = int(asset.get("size") or 0)
+        _set_update(state="downloading", received=0, total=total, message="正在下载更新包…",
+                    error="", version=normalize_version(version), asset=str(asset.get("name") or ""))
+        _, header_sha = _download_to_file(url, part, total_hint=total)
+        expected_sha = expected_sha or header_sha
+        _set_update(state="verifying", message="正在校验更新包…")
+        if expected_sha:
+            actual = _sha256_file(part)
+            if actual.lower() != expected_sha.lower():
+                part.unlink(missing_ok=True)
+                _set_update(state="error", message="更新包 SHA256 校验失败，已中止（请到发布页手动下载）",
+                            error="sha256_mismatch")
+                return
+        else:
+            logger.warning("更新包未提供 SHA256 摘要，跳过完整性校验: %s", url)
+        part.replace(zip_path)
+        script = build_update_script(zip_path, _app_dir(), _exe_name(), version)
+        _set_update(state="ready", message="更新包已就绪，准备重启并应用更新…", total=total or _update_state.get("received", 0))
+        _set_update(state="applying", message="正在退出并应用更新，程序将自动重启…")
+        _launch_script(script)
+        time.sleep(0.5)
+        _exit_process()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("应用内更新失败: %s", exc)
+        _set_update(state="error", message=f"更新失败：{str(exc)[:160]}", error="download_failed")
+
+
+def start_update() -> dict[str, Any]:
+    """开始下载并应用更新。仅 Windows 冻结桌面版可用；返回当前进度快照。"""
+    global _update_thread
+    if not is_update_supported():
+        snap = update_progress()
+        snap.update({"supported": False, "state": "idle",
+                     "message": "仅 Windows 打包桌面版支持应用内更新，源码模式请前往发布页下载"})
+        return snap
+    with _LOCK:
+        if _update_thread is not None and _update_thread.is_alive():
+            return update_progress()
+        status = get_status()
+        if not status.get("has_update"):
+            snap = update_progress()
+            snap.update({"error": "no_update", "message": "当前没有可用更新，请先检查更新"})
+            return snap
+        asset = pick_update_asset(status.get("assets") or [], status.get("recommended_asset"))
+        if not asset or not str(asset.get("download_url") or "").startswith(("http://", "https://")):
+            snap = update_progress()
+            snap.update({"state": "error", "error": "no_asset", "message": "未找到可下载的更新包，请前往发布页手动下载"})
+            return snap
+        version = str(status.get("latest_version") or "")
+        _set_update(state="downloading", received=0, total=int(asset.get("size") or 0),
+                    message="正在准备下载更新包…", error="", version=version,
+                    asset=str(asset.get("name") or ""))
+        _update_thread = threading.Thread(target=_update_worker, args=(asset, version),
+                                          daemon=True, name="docflow-updater")
+        _update_thread.start()
+        return update_progress()

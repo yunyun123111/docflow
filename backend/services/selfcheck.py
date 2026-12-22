@@ -145,6 +145,24 @@ def _check_ocr() -> dict:
         return {"key": "ocr", "label": "OCR", "level": WARN, "message": f"依赖缺失：{str(e)[:80]}", "detail": "", "fix": None}
 
 
+def _check_ocr_kie() -> dict:
+    """视觉 KIE 兜底：默认关闭；开启时检查前置条件是否齐备。"""
+    if not settings.OCR_KIE_ENABLED:
+        return {"key": "ocr_kie", "label": "视觉 KIE 兜底", "level": INFO,
+                "message": "未启用（默认关闭，OCR 质量差时仅告警不改字段）", "detail": "", "fix": None}
+    if not settings.OCR_ENABLED:
+        return {"key": "ocr_kie", "label": "视觉 KIE 兜底", "level": WARN,
+                "message": "已开启但 OCR 未启用，KIE 不会被触发", "detail": "", "fix": None}
+    from backend.services import ai
+
+    if not ai.ai_enabled():
+        return {"key": "ocr_kie", "label": "视觉 KIE 兜底", "level": WARN,
+                "message": "已开启但 AI 未启用或配置不全（缺 AI_BASE_URL / AI_MODEL），KIE 不会生效", "detail": "", "fix": None}
+    return {"key": "ocr_kie", "label": "视觉 KIE 兜底", "level": OK,
+            "message": f"已启用（触发阈值：OCR 均分 < {settings.OCR_WARN_SCORE} 或合同编号/金额置信度 < {settings.OCR_KIE_MIN_SCORE}）",
+            "detail": f"模型 {settings.AI_MODEL}", "fix": None}
+
+
 def _check_seal() -> dict:
     try:
         import cv2  # noqa: F401
@@ -304,7 +322,9 @@ def _check_missing_files() -> dict:
     names = "、".join(str(i) for i in missing[:5])
     return {"key": "ghosts", "label": "记录与磁盘一致性", "level": WARN if len(missing) < 100 else ERR,
             "message": f"{len(missing)} 条记录的文件已不在磁盘上（无法预览/打开）",
-            "detail": f"文档 id：{names}{' …' if len(missing) > 5 else ''}；一键清理会把它们移入回收站",
+            "detail": (f"文档 id：{names}{' …' if len(missing) > 5 else ''}；"
+                       "可先用「重新关联失效文件」按文件名/大小/哈希找回；确实找不到再点「修复」"
+                       "把它们移入回收站"),
             "fix": "prune_missing"}
 
 
@@ -443,7 +463,7 @@ def run_checks(quick: bool = False) -> dict:
     items: list[dict] = []
     all_fns = (_check_runtime, _check_dirs, _check_disk, _check_database, _check_db_capacity, _check_fts, _check_cache,
                _check_interrupted, _check_recycle_conflicts, _check_missing_files, _check_bundles, _check_ocr, _check_ocr_models,
-               _check_seal, _check_ai, _check_watch, _check_email, _check_security, _check_backup,
+               _check_ocr_kie, _check_seal, _check_ai, _check_watch, _check_email, _check_security, _check_backup,
                _check_company)
     for fn in [f for f in all_fns if not (quick and f.__name__ in slow)]:
         try:
@@ -460,7 +480,7 @@ def run_checks(quick: bool = False) -> dict:
 
 
 FIXES = ("dirs", "fts", "backup_now", "preview_cache", "requeue", "purge_recycle", "prune_missing", "vacuum",
-         "rebuild_bundles")
+         "rebuild_bundles", "relocate_missing")
 
 
 def repair(action: str) -> dict:
@@ -511,6 +531,14 @@ def _repair_inner(action: str) -> dict:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("清理失效记录失败 id=%s: %s", d.id, exc)
         return {"ok": True, "detail": f"已把 {n} 条文件已丢失的记录移入回收站（可在回收站彻底删除）"}
+    if action == "relocate_missing":
+        from backend.database import SessionLocal
+        from backend.services import relocate as relocate_service
+
+        with SessionLocal() as db:
+            out = relocate_service.relocate(db)
+        return {"ok": True, "detail": (f"已重新关联 {out['relinked']} 份文件"
+                                       f"（待定 {out['ambiguous']}，未找到 {out['unresolved']}）")}
     if action == "rebuild_bundles":
         from backend.database import SessionLocal
 

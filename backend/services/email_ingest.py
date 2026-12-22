@@ -62,15 +62,54 @@ def _save_seen(ids: set[str]) -> None:
     _seen_file().write_text("\n".join(sorted(ids)), encoding="utf-8")
 
 
+def _send_imap_id(m: imaplib.IMAP4) -> None:
+    """登录后发送 IMAP ID 命令（RFC 2971）。
+
+    163/188 等网易邮箱在 SELECT 前缺少 ID 信息会返回 "SELECT Unsafe Login"。
+    imaplib 的 Commands 表不包含 ID（_simple_command 会直接 KeyError），
+    所以这里手动构造原始命令字节发送；服务器不支持时静默忽略，不阻断收件。
+    """
+    try:
+        from backend.config import VERSION
+
+        tag = m._new_tag()
+        params = (
+            f'"name" "DocFlow" "version" "{VERSION}" "vendor" "DocFlow" '
+            f'"support-email" "support@docflow.local"'
+        ).encode("ascii", "replace")
+        m.send(tag + b" ID (" + params + b")\r\n")
+        typ, data = m._get_tagged_response(tag)
+        if typ == "OK":
+            logger.info("IMAP ID 信息已发送（RFC 2971）")
+        else:
+            logger.debug("IMAP ID 服务器未接受: %s %s", typ, data)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("IMAP ID 命令发送失败（忽略，继续）: %s", e)
+
+
 def _connect() -> imaplib.IMAP4:
     connection = imaplib.IMAP4_SSL if settings.EMAIL_SSL else imaplib.IMAP4
     m = connection(settings.EMAIL_IMAP_HOST, settings.EMAIL_IMAP_PORT, timeout=20)
     try:
         m.login(settings.EMAIL_USER, settings.EMAIL_PASSWORD)
-        if m.select("INBOX")[0] != "OK":
-            raise RuntimeError("无法打开收件箱")
+        # 网易（163/188 等）要求登录后、SELECT 前带上 IMAP ID 信息
+        _send_imap_id(m)
+        typ, data = m.select("INBOX")
+        if typ != "OK":
+            # 把服务端原始错误透出，便于定位（如 163 的 "SELECT Unsafe Login"）
+            parts: list[str] = []
+            for item in (data or []):
+                if isinstance(item, bytes):
+                    parts.append(item.decode("utf-8", "ignore"))
+                elif item is not None:
+                    parts.append(str(item))
+            detail = " ".join(p for p in parts if p).strip() or "SELECT failed"
+            raise RuntimeError(f"IMAP 选择收件箱失败：{detail}")
     except Exception:
-        m.shutdown()
+        try:
+            m.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
         raise
     return m
 

@@ -32,6 +32,8 @@ class ParseResult:
     # 空列表表示这份文件没有页的概念（Excel/纯文本），不猜页码。
     page_starts: list[int] = field(default_factory=list)
     needs_review: bool = False
+    # OCR 质量汇总（仅走 OCR 的页有值）：{"avg_score": float, "pages": int, "min_score": float}
+    quality: dict | None = None
 
 
 def page_at(page_starts: list[int], offset: int) -> int | None:
@@ -46,16 +48,42 @@ def page_at(page_starts: list[int], offset: int) -> int | None:
 def parse_file(path: Path) -> ParseResult:
     kind = get_file_type(path)
     if kind == "pdf":
-        return _parse_pdf(path)
-    if kind in ("docx", "doc"):
-        return _parse_word(path)
-    if kind in ("xlsx", "xls"):
-        return _parse_excel(path)
-    if kind in ("txt", "csv"):
-        return _parse_text(path)
-    if kind == "image":
-        return _parse_image(path)
-    raise ValueError(f"不支持的文件类型: {path.suffix}")
+        res = _parse_pdf(path)
+    elif kind in ("docx", "doc"):
+        res = _parse_word(path)
+    elif kind in ("xlsx", "xls"):
+        res = _parse_excel(path)
+    elif kind in ("txt", "csv"):
+        res = _parse_text(path)
+    elif kind == "image":
+        res = _parse_image(path)
+    else:
+        raise ValueError(f"不支持的文件类型: {path.suffix}")
+    # OCR 文本二次清洗：只对走过 OCR 的文本做（数字纠错 / 日期统一 / 公司名模糊归一）
+    if res.ocr_used and res.text:
+        from backend.config import settings
+
+        if settings.OCR_CLEAN_ENABLED:
+            from backend.services.ocr_clean import get_known_companies, ocr_cleaner
+
+            try:
+                known = _known_companies()
+                cleaned = ocr_cleaner.clean(res.text, known_companies=known)
+                res.text = cleaned.text
+            except Exception:  # noqa: BLE001 清洗失败不影响原文
+                pass
+    return res
+
+
+def _known_companies() -> list[str]:
+    try:
+        from backend.database import SessionLocal
+        from backend.services.ocr_clean import get_known_companies
+
+        with SessionLocal() as db:
+            return get_known_companies(db)
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _parse_text(path: Path) -> ParseResult:
@@ -81,6 +109,7 @@ def _parse_pdf(path: Path) -> ParseResult:
     ocr_empty = 0
     ocr_unavailable = 0
     low_quality_pages = 0
+    ocr_scores: list[float] = []
     max_ocr = max(0, int(settings.OCR_MAX_PAGES))
     with pymupdf.open(fs_path(path)) as doc:
         for page in doc:
@@ -97,6 +126,8 @@ def _parse_pdf(path: Path) -> ParseResult:
                             from backend.services import ocr as ocr_service
 
                             q = ocr_service.take_quality()
+                            if q:
+                                ocr_scores.append(float(q.get("avg_score", 0.0) or 0.0))
                             if q and q.get("avg_score", 1.0) < float(settings.OCR_WARN_SCORE):
                                 low_quality_pages += 1
                         else:
@@ -112,7 +143,10 @@ def _parse_pdf(path: Path) -> ParseResult:
         pages = doc.page_count
     res = ParseResult(text="\n".join(out), pages=pages, ocr_used=ocr_pages > 0,
                       page_starts=page_starts,
-                      needs_review=bool(ocr_skipped or ocr_unavailable or ocr_empty or low_quality_pages))
+                      needs_review=bool(ocr_skipped or ocr_unavailable or ocr_empty or low_quality_pages),
+                      quality=({"avg_score": round(sum(ocr_scores) / len(ocr_scores), 3),
+                                "pages": len(ocr_scores), "min_score": round(min(ocr_scores), 3)}
+                               if ocr_scores else None))
     if ocr_pages:
         res.warnings.append(f"{ocr_pages}/{pages} 页由 OCR 识别")
     if ocr_skipped:
@@ -175,7 +209,8 @@ def _parse_image(path: Path) -> ParseResult:
         warnings.append("图片 OCR 未识别到文字，请核对原件")
     elif quality and quality.get("avg_score", 1.0) < settings.OCR_WARN_SCORE:
         warnings.append("图片 OCR 识别质量差，请核对字段")
-    return ParseResult(text=text, pages=1, ocr_used=True, warnings=warnings, needs_review=bool(warnings))
+    return ParseResult(text=text, pages=1, ocr_used=True, warnings=warnings,
+                       needs_review=bool(warnings), quality=quality or None)
 
 
 def OCR_AVAILABLE() -> bool:

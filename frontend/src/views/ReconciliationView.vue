@@ -28,7 +28,7 @@ const TYPE_LABEL: any = {
   amount_mismatch: '金额不符', extra_doc: '文档无台账', date_suspect: '日期可疑',
   seal_missing: '疑似缺章',
   insufficient_data: '数据不足', not_yet_due: '账期未到', content_match_pending: '内容匹配待确认',
-  business_line_conflict: '业务线冲突',
+  business_line_conflict: '业务线冲突', interest_mismatch: '跨端利息不符',
 }
 const MATCH_LABEL: any = {
   contract_no: '编号确证', contract_no_short: '短号兼容',
@@ -58,11 +58,163 @@ function diffLabel(d: any) {
   return TYPE_LABEL[d.type] || d.type
 }
 
-const viewTab = ref<'recon' | 'archive'>('recon')
+const viewTab = ref<'recon' | 'archive' | 'urges'>('recon')
 const archiveLedger = ref<any>(null)
 const archiveLoading = ref(false)
 const archiveSubTab = ref('summaries')
 const archiveSaving = ref(false)
+
+// ---------- 巡检变化提醒（T7d） ----------
+const changes = ref<any>(null)
+
+async function loadChanges() {
+  try {
+    const st: any = await http.get('/reconciliation/scheduler/status')
+    changes.value = st?.changes || null
+  } catch { changes.value = null }
+}
+
+async function ackChanges() {
+  await http.post('/reconciliation/scheduler/changes/ack')
+  if (changes.value) changes.value = { ...changes.value, ack: true }
+}
+
+// ---------- 差异视角：按客户 / 按期间聚合（T7a） ----------
+const diffView = ref<'diff' | 'customer' | 'month'>('diff')
+const summary = ref<any[]>([])
+const summaryLoading = ref(false)
+const focusRow = ref<any>(null)
+
+const normKey = (s: string) => String(s || '').replace(/[^0-9A-Za-z\u4e00-\u9fa5]/g, '').toUpperCase()
+
+const shownDiffs = computed(() => {
+  if (!focusRow.value) return diffs.value
+  const set = new Set((focusRow.value.contract_nos || []).map((x: string) => normKey(x)))
+  return diffs.value.filter((d: any) => set.has(normKey(d.contract_no)))
+})
+
+const summaryHasExternal = computed(() => summary.value.some((it: any) => it.external_count > 0))
+
+async function loadSummary() {
+  if (!activeRun.value || diffView.value === 'diff') return
+  summaryLoading.value = true
+  try {
+    const r: any = await http.get(`/reconciliation/runs/${activeRun.value.id}/summary`, {
+      params: { group: diffView.value },
+    })
+    summary.value = r.items || []
+  } finally { summaryLoading.value = false }
+}
+
+function switchDiffView(v: any) {
+  diffView.value = v
+  focusRow.value = null
+  if (v === 'diff') return
+  loadSummary()
+}
+
+function focusSummaryRow(row: any) {
+  focusRow.value = row
+  diffView.value = 'diff'
+}
+
+function clearFocus() {
+  focusRow.value = null
+  if (activeRun.value) selectRun(activeRun.value)
+}
+
+// ---------- 完整性校验：发票号跨合同唯一（T7b） ----------
+const invLoading = ref(false)
+const invResult = ref<any>(null)
+
+async function checkInvoiceUniqueness() {
+  invLoading.value = true
+  try {
+    invResult.value = await http.get('/reconciliation/invoice-uniqueness')
+    if (!invResult.value.groups.length) ElMessage.success(`已检 ${invResult.value.checked} 张发票，未发现跨合同/跨业务包重复`)
+  } finally { invLoading.value = false }
+}
+
+// ---------- 催办清单（T7c） ----------
+const urges = ref<any[]>([])
+const urgesLoading = ref(false)
+
+async function loadUrges() {
+  urgesLoading.value = true
+  try {
+    urges.value = await http.get('/reconciliation/urge-list')
+  } finally { urgesLoading.value = false }
+}
+
+async function urgeFromEvidence() {
+  const d = evDiff.value
+  if (!d) return
+  const role = d.type === 'missing_required'
+    ? (d.detail?.required_role || '必备单据')
+    : d.type === 'missing_doc' ? '结算单/发票' : d.type === 'missing_payment' ? '银行回单/回款' : (TYPE_LABEL[d.type] || '')
+  const { value } = await ElMessageBox.prompt(`催办对象：${d.contract_no || '—'}（${role || '缺件'}）`, '记一次催办', {
+    inputPlaceholder: '备注：怎么催的、对方怎么说（可留空）', inputValue: '',
+  })
+  await http.post('/reconciliation/urges', { contract_no: d.contract_no || '', role, note: value || '' })
+  ElMessage.success('已记录催办')
+  if (viewTab.value === 'urges') await loadUrges()
+}
+
+// ---------- 外部明细（T7e，只读参考） ----------
+const extOpen = ref(false)
+const extBatches = ref<any[]>([])
+const extItems = ref<any[]>([])
+const extSelected = ref('')
+const extLoading = ref(false)
+const extUploading = ref(false)
+const extColumnMap = ref('')
+const extInput = ref<HTMLInputElement>()
+
+async function openExternal() {
+  extOpen.value = true
+  await loadExtBatches()
+}
+
+async function loadExtBatches() {
+  extLoading.value = true
+  try {
+    extBatches.value = await http.get('/reconciliation/external-details/batches')
+    if (extBatches.value.length && !extBatches.value.some((b: any) => b.batch_no === extSelected.value)) {
+      extSelected.value = extBatches.value[0].batch_no
+    }
+    if (extSelected.value) await loadExtItems(extSelected.value)
+    else extItems.value = []
+  } finally { extLoading.value = false }
+}
+
+async function loadExtItems(batch: string) {
+  extSelected.value = batch
+  extItems.value = await http.get('/reconciliation/external-details/items', { params: { batch_no: batch } })
+}
+
+async function uploadExternal(e: Event) {
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (!f) return
+  const fd = new FormData()
+  fd.append('file', f)
+  if (extColumnMap.value.trim()) fd.append('column_map', extColumnMap.value.trim())
+  extUploading.value = true
+  try {
+    const r: any = await http.post('/reconciliation/external-details/import', fd)
+    ElMessage.success(`已导入 ${r.rows} 行外部明细（合计 ${money(r.total_amount)}）`)
+    extSelected.value = r.batch_no
+    await loadExtBatches()
+  } catch { /* 拦截器已提示 */ } finally { extUploading.value = false }
+}
+
+async function removeExtBatch(b: any) {
+  await ElMessageBox.confirm(`删除外部明细批次 ${b.batch_no}（${b.rows} 行）？`, '删除批次', { type: 'warning' })
+  await http.delete(`/reconciliation/external-details/batches/${b.batch_no}`)
+  if (extSelected.value === b.batch_no) { extSelected.value = ''; extItems.value = [] }
+  await loadExtBatches()
+}
 
 async function loadArchiveLedger() {
   archiveLoading.value = true
@@ -99,23 +251,143 @@ function openArchiveDoc(docId: number) {
 
 function onTabSwitch(name: any) {
   if (name === 'archive' && !archiveLedger.value) loadArchiveLedger()
+  if (name === 'urges') loadUrges()
+  if (name === 'recon') loadChanges()
 }
 
 async function loadAll() {
   ledgers.value = await http.get('/reconciliation/ledgers')
   runs.value = await http.get('/reconciliation/runs')
   if (viewTab.value === 'archive') await loadArchiveLedger()
+  if (viewTab.value === 'urges') await loadUrges()
+  if (viewTab.value === 'recon') await loadChanges()
 }
 
 async function uploadLedger(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
   if (!f) return
   const fd = new FormData()
   fd.append('name', f.name.replace(/\.[^.]+$/, ''))
   fd.append('file', f)
-  const r: any = await http.post('/reconciliation/ledgers', fd)
-  ElMessage.success(`识别 ${r.rows} 条合同（结算 ${r.settlement_rows} / 回款 ${r.payment_rows}）`)
-  await loadAll()
+  input.value = ''
+  try {
+    const r: any = await http.post('/reconciliation/ledgers', fd)
+    if (r.duplicate) {
+      ElMessage.info(`文件与已有台账「${r.name}」完全相同，已直接使用该台账`)
+    } else if (r.updated) {
+      ElMessage.success(`同名台账已更新：${r.rows} 条合同（结算 ${r.settlement_rows} / 回款 ${r.payment_rows}）`)
+    } else {
+      ElMessage.success(`识别 ${r.rows} 条合同（结算 ${r.settlement_rows} / 回款 ${r.payment_rows}）`)
+    }
+    await loadAll()
+    await openLedgerConfig({ id: r.id })
+  } catch { /* 错误提示已由拦截器弹出 */ }
+}
+
+// ---------- 台账数据源管理：配置抽屉 / 启停 / 重载 / 试匹配 ----------
+const KIND_OPTIONS = [
+  { value: 'contract', label: '合同台账' },
+  { value: 'settlement', label: '结算 / 发票' },
+  { value: 'payment', label: '回款 / 付款' },
+  { value: 'ignore', label: '忽略' },
+]
+const KIND_LABEL: Record<string, string> = { contract: '合同台账', settlement: '结算/发票', payment: '回款/付款',
+  ignore: '忽略', detail: '明细(跳过)', unknown: '未识别' }
+function kindLabel(k: string) { return KIND_LABEL[k] || k || '忽略' }
+
+const cfgOpen = ref(false)
+const cfgLoading = ref(false)
+const cfgSaving = ref(false)
+const cfg = ref<any>(null)
+const cfgExpanded = ref<string[]>([])
+
+async function openLedgerConfig(l: any) {
+  cfgOpen.value = true
+  cfgLoading.value = true
+  try {
+    const d: any = await http.get(`/reconciliation/ledgers/${l.id}`)
+    const sheetMap: Record<string, string> = {}
+    const columnMap: Record<string, Record<string, string>> = {}
+    for (const s of d.sheets || []) {
+      const saved = d.sheet_map?.[s.name]
+      sheetMap[s.name] = saved || (['contract', 'settlement', 'payment'].includes(s.auto_kind) ? s.auto_kind : 'ignore')
+      const existing = d.column_map?.[s.name] || {}
+      const cur: Record<string, string> = {}
+      for (const f of d.field_options || []) cur[f.key] = existing[f.key] || ''
+      columnMap[s.name] = cur
+    }
+    cfg.value = { ...d, edit_name: d.name, edit_sheet_map: sheetMap, edit_column_map: columnMap }
+    cfgExpanded.value = (d.sheets || []).slice(0, 1).map((s: any) => s.name)
+  } finally { cfgLoading.value = false }
+}
+
+async function saveLedgerConfig() {
+  if (!cfg.value) return
+  const column_map: Record<string, Record<string, string>> = {}
+  for (const s of cfg.value.sheets || []) {
+    const m = cfg.value.edit_column_map[s.name] || {}
+    const clean: Record<string, string> = {}
+    for (const [k, v] of Object.entries(m)) if (String(v || '').trim()) clean[k] = String(v).trim()
+    if (Object.keys(clean).length) column_map[s.name] = clean
+  }
+  cfgSaving.value = true
+  try {
+    const r: any = await http.put(`/reconciliation/ledgers/${cfg.value.id}/config`, {
+      name: cfg.value.edit_name,
+      sheet_map: cfg.value.edit_sheet_map,
+      column_map,
+    })
+    ElMessage.success(`已保存并重载：${r.rows} 条合同`)
+    await loadAll()
+    await openLedgerConfig({ id: cfg.value.id })
+  } finally { cfgSaving.value = false }
+}
+
+async function toggleLedgerEnabled(l: any, val: boolean) {
+  try {
+    await http.put(`/reconciliation/ledgers/${l.id}/config`, { enabled: val })
+    ElMessage.success(val ? `已启用「${l.name}」，对账默认使用最新启用台账` : `已停用「${l.name}」`)
+    await loadAll()
+  } catch { await loadAll() }
+}
+
+async function reloadLedger(l: any) {
+  try {
+    const r: any = await http.post(`/reconciliation/ledgers/${l.id}/reload`)
+    ElMessage.success(`已按当前配置重读文件：${r.rows} 条合同`)
+    await loadAll()
+  } catch { /* 拦截器已提示 */ }
+}
+
+const tmOpen = ref(false)
+const tmLedger = ref<any>(null)
+const tmLoading = ref(false)
+const tmResult = ref<any>(null)
+const tmForm = ref<any>({ contract_no: '', customer: '', amount: '', goods: '', vessel: '', quantity: '' })
+
+function openTestMatch(l: any) {
+  tmLedger.value = l
+  tmForm.value = { contract_no: '', customer: '', amount: '', goods: '', vessel: '', quantity: '' }
+  tmResult.value = null
+  tmOpen.value = true
+}
+
+async function runTestMatch() {
+  const features: Record<string, any> = {}
+  for (const k of ['goods', 'vessel', 'quantity']) {
+    if (String(tmForm.value[k] || '').trim()) features[k] = String(tmForm.value[k]).trim()
+  }
+  const amt = String(tmForm.value.amount ?? '').trim()
+  tmLoading.value = true
+  try {
+    tmResult.value = await http.post(`/reconciliation/ledgers/${tmLedger.value.id}/test-match`, {
+      contract_no: tmForm.value.contract_no || '',
+      customer: tmForm.value.customer || '',
+      amount: amt === '' ? null : Number(amt),
+      features,
+    })
+  } finally { tmLoading.value = false }
 }
 
 async function runRecon() {
@@ -136,6 +408,7 @@ async function selectRun(run: any) {
   const params: any = { only_open: onlyOpen.value }
   if (typeFilter.value) params.type = typeFilter.value
   diffs.value = await http.get(`/reconciliation/runs/${run.id}/diffs`, { params })
+  if (diffView.value !== 'diff') await loadSummary()
 }
 
 async function resolve(d: any) {
@@ -299,9 +572,42 @@ onActivated(loadAll)
     <el-tabs v-model="viewTab" style="margin-bottom: 10px" @tab-change="onTabSwitch">
       <el-tab-pane label="外部台账与对账" name="recon" />
       <el-tab-pane label="由档案生成业务台账" name="archive" />
+      <el-tab-pane label="催办清单" name="urges" />
     </el-tabs>
 
-    <template v-if="viewTab === 'archive'">
+    <template v-if="viewTab === 'urges'">
+      <el-card class="page-card" v-loading="urgesLoading">
+        <template #header>
+          <div style="display: flex; align-items: center; gap: 8px">
+            <span>缺件催办清单（按合同聚合）</span>
+            <div style="flex: 1" />
+            <el-button size="small" @click="loadUrges">刷新</el-button>
+          </div>
+        </template>
+        <el-table :data="urges" size="small" empty-text="还没有催办记录：在差异「依据」抽屉里点「记一次催办」">
+          <el-table-column prop="contract_no" label="合同编号" width="150" />
+          <el-table-column prop="customer" label="客户" min-width="140" show-overflow-tooltip />
+          <el-table-column label="仍未关闭的缺件" min-width="180">
+            <template #default="{ row }">
+              <el-tag v-for="r in row.missing_roles || []" :key="r" size="small" type="danger" style="margin-right: 4px">{{ r }}</el-tag>
+              <span v-if="!(row.missing_roles || []).length" class="muted">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="催办次数" width="82" align="center">
+            <template #default="{ row }"><b>{{ row.urge_count }}</b></template>
+          </el-table-column>
+          <el-table-column label="最近催办" width="150">
+            <template #default="{ row }">
+              <div>{{ row.last_at ? fmtTime(row.last_at).slice(5) : '—' }}</div>
+              <div class="muted hint">{{ row.last_role || '' }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column prop="last_note" label="最近备注" min-width="180" show-overflow-tooltip />
+        </el-table>
+      </el-card>
+    </template>
+
+    <template v-else-if="viewTab === 'archive'">
       <el-card v-loading="archiveLoading" class="page-card">
         <template #header>
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
@@ -428,26 +734,60 @@ onActivated(loadAll)
       </el-card>
     </template>
 
-    <el-row v-else :gutter="12">
+    <template v-else>
+    <el-alert v-if="changes && !changes.ack && (changes.new_count || changes.gone_count)" type="warning" show-icon
+              :closable="false" style="margin-bottom: 10px">
+      <template #title>
+        <span style="margin-right: 8px">
+          第 {{ changes.run_id }} 期巡检相比上期：新增 <b>{{ changes.new_count }}</b> 条、消失 <b>{{ changes.gone_count }}</b> 条差异
+        </span>
+        <el-button size="small" text type="primary" @click="ackChanges">知道了</el-button>
+      </template>
+      <div v-if="Object.keys(changes.by_contract || {}).length" class="changes-contracts">
+        涉及合同：
+        <el-tag v-for="(v, k) in changes.by_contract" :key="k" size="small" style="margin-right: 4px">
+          {{ k }}<template v-if="v.new"> 新增 {{ v.new }}</template><template v-if="v.gone"> 消失 {{ v.gone }}</template>
+        </el-tag>
+      </div>
+    </el-alert>
+    <el-row :gutter="12">
       <el-col :span="7">
-        <el-card class="page-card" header="业务台账">
-          <el-button @click="ledgerUpload?.click()">上传台账 Excel</el-button>
+        <el-card class="page-card">
+          <template #header>
+            <div style="display: flex; align-items: center; gap: 6px">
+              <span>业务台账</span>
+              <div style="flex: 1" />
+              <el-button size="small" type="primary" plain @click="openExternal">外部明细</el-button>
+              <el-button size="small" @click="ledgerUpload?.click()">上传台账 Excel</el-button>
+            </div>
+          </template>
           <input ref="ledgerUpload" type="file" accept=".xlsx,.xlsm" hidden @change="uploadLedger" />
           <el-table :data="ledgers" size="small" style="margin-top: 10px">
-            <el-table-column prop="name" label="名称" show-overflow-tooltip />
-            <el-table-column prop="rows" label="合同行" width="70" class-name="col-md" label-class-name="col-md" />
-            <el-table-column label="版本" width="62">
+            <el-table-column prop="name" label="名称" min-width="96" show-overflow-tooltip />
+            <el-table-column prop="rows" label="合同行" width="64" class-name="col-md" label-class-name="col-md" />
+            <el-table-column label="启用" width="54">
+              <template #default="{ row }">
+                <el-switch :model-value="row.enabled" size="small" @change="(v: any) => toggleLedgerEnabled(row, !!v)" />
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="58">
               <template #default="{ row }"><el-tag v-if="row.is_current" size="small" type="success">当前</el-tag><span v-else class="muted">历史</span></template>
             </el-table-column>
-            <el-table-column label="操作" width="104">
+            <el-table-column label="操作" min-width="150">
               <template #default="{ row }">
-                <el-button size="small" text type="primary" @click="previewLedger(row)">原表</el-button>
-                <el-button size="small" text type="danger" @click="removeLedger(row)">删</el-button>
+                <div class="ledger-ops">
+                  <el-button size="small" text type="primary" @click="openLedgerConfig(row)">配置</el-button>
+                  <el-button size="small" text type="primary" @click="openTestMatch(row)">试匹配</el-button>
+                  <el-button size="small" text @click="reloadLedger(row)">重载</el-button>
+                  <el-button size="small" text type="primary" @click="previewLedger(row)">原表</el-button>
+                  <el-button size="small" text type="danger" @click="removeLedger(row)">删</el-button>
+                </div>
               </template>
             </el-table-column>
           </el-table>
           <div style="font-size: 12px; color: var(--el-text-color-secondary); margin-top: 6px">
             表头支持常见别名：合同编号/客户名称/合同金额/签订日期/业务类别；结算、回款各一张工作表自动识别。
+            表头认不出时点「配置」手工指定工作表类型与列映射；同名上传会覆盖更新，同一文件重复上传不会重复建账。
           </div>
         </el-card>
         <el-card class="page-card" header="对账">
@@ -482,10 +822,49 @@ onActivated(loadAll)
             </el-table-column>
           </el-table>
         </el-card>
+        <el-card class="page-card">
+          <template #header>
+            <div style="display: flex; align-items: center; gap: 8px">
+              <span>完整性校验 · 发票号唯一</span>
+              <div style="flex: 1" />
+              <el-button size="small" :loading="invLoading" @click="checkInvoiceUniqueness">检查重复发票</el-button>
+            </div>
+          </template>
+          <div v-if="!invResult" class="muted hint">
+            对已归档发票按「单据编号」（缺失时回退正文发票号码）聚合，列出跨合同或跨业务包重复的发票号。
+          </div>
+          <template v-else>
+            <el-alert v-if="!invResult.groups.length" type="success" :closable="false" show-icon
+                      :title="`已检 ${invResult.checked} 张发票，未发现跨合同重复`" />
+            <template v-else>
+              <el-alert type="warning" :closable="false" show-icon style="margin-bottom: 8px"
+                        :title="`已检 ${invResult.checked} 张发票，发现 ${invResult.duplicate_groups} 组重复`" />
+              <div v-for="g in invResult.groups" :key="g.invoice_no" class="inv-group">
+                <div class="inv-head">
+                  <b class="mono">{{ g.invoice_no }}</b>
+                  <el-tag size="small" type="danger">{{ g.count }} 张</el-tag>
+                </div>
+                <div class="muted hint">
+                  合同：{{ g.contract_nos.join('、') || '—' }}
+                  <template v-if="g.bundle_ids.length"> · 业务包 #{{ g.bundle_ids.join(' / #') }}</template>
+                </div>
+                <div v-for="d in g.documents" :key="d.id" class="inv-doc">
+                  <el-button size="small" text type="primary" @click="previewId = d.id; previewOpen = true">{{ d.filename }}</el-button>
+                  <span class="muted hint">{{ d.contract_no || '无合同号' }}</span>
+                </div>
+              </div>
+            </template>
+          </template>
+        </el-card>
       </el-col>
       <el-col :span="17">
         <el-card :header="activeRun ? `第 ${activeRun.id} 期差异明细` : '差异明细'">
-          <div style="display: flex; gap: 10px; margin-bottom: 10px">
+          <div style="display: flex; gap: 10px; margin-bottom: 10px; align-items: center; flex-wrap: wrap">
+            <el-radio-group :model-value="diffView" size="small" @change="switchDiffView">
+              <el-radio-button value="diff">差异</el-radio-button>
+              <el-radio-button value="customer">按客户</el-radio-button>
+              <el-radio-button value="month">按期间</el-radio-button>
+            </el-radio-group>
             <el-checkbox v-model="onlyOpen" @change="selectRun(activeRun)">只看未处理</el-checkbox>
             <el-select v-model="typeFilter" placeholder="类型" clearable style="width: 150px" @change="selectRun(activeRun)">
               <el-option v-for="(v, k) in TYPE_LABEL" :key="k" :label="v" :value="k" />
@@ -494,7 +873,61 @@ onActivated(loadAll)
             <el-button :disabled="!activeRun" size="small" @click="exportRun('csv')">导出 CSV</el-button>
             <el-button :disabled="!activeRun" size="small" @click="exportRun('xlsx')">导出 Excel</el-button>
           </div>
-          <el-table :data="diffs" size="small" max-height="560">
+
+          <template v-if="diffView !== 'diff'">
+            <el-table :data="summary" size="small" max-height="560" v-loading="summaryLoading"
+                      :empty-text="activeRun ? '暂无数据' : '先在左侧选择一期对账记录'">
+              <el-table-column prop="label" :label="diffView === 'month' ? '期间' : '客户'" min-width="170" show-overflow-tooltip />
+              <el-table-column prop="contracts" label="合同数" width="68" align="center" />
+              <el-table-column label="合同额" width="115" align="right">
+                <template #default="{ row }">{{ money(row.amount) }}</template>
+              </el-table-column>
+              <el-table-column label="差异" width="150">
+                <template #default="{ row }">
+                  <div class="run-tags">
+                    <el-tag v-for="(v, k) in row.by_type" :key="k" size="small"
+                            :type="String(k).indexOf('missing') === 0 ? 'danger' : 'info'">
+                      {{ TYPE_LABEL[k] || k }} {{ v }}
+                    </el-tag>
+                    <span v-if="!Object.keys(row.by_type || {}).length" class="muted">无差异 ✓</span>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="未解决" width="72" align="center">
+                <template #default="{ row }">
+                  <span :class="row.open_diffs ? 'gap-bad' : ''">{{ row.open_diffs }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="处理率" width="76" align="center">
+                <template #default="{ row }">{{ Math.round((row.resolution_rate || 0) * 100) }}%</template>
+              </el-table-column>
+              <el-table-column v-if="summaryHasExternal" label="外部明细参考" width="128" align="right">
+                <template #default="{ row }">
+                  <template v-if="row.external_count">
+                    <div>{{ money(row.external_amount) }}</div>
+                    <div class="muted hint">{{ row.external_count }} 笔·不计入判定</div>
+                  </template>
+                  <span v-else class="muted">—</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="72" align="center">
+                <template #default="{ row }">
+                  <el-button size="small" text type="primary" :disabled="!row.total_diffs" @click="focusSummaryRow(row)">看差异</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+            <div v-if="summaryHasExternal" class="muted hint" style="margin-top: 6px">
+              外部明细（银行流水 / 开票明细）只作为参考金额并列展示，不参与差异判定。
+            </div>
+          </template>
+
+          <template v-else>
+            <div v-if="focusRow" style="margin-bottom: 8px">
+              <el-tag closable type="primary" @close="clearFocus">
+                已筛选：{{ focusRow.label }}（{{ focusRow.contracts }} 份合同）· 点 × 看全部
+              </el-tag>
+            </div>
+            <el-table :data="shownDiffs" size="small" max-height="560">
             <el-table-column label="类型" width="138">
               <template #default="{ row }"><el-tag size="small" :type="SEV_TYPE[row.severity]">{{ diffLabel(row) }}</el-tag></template>
             </el-table-column>
@@ -522,9 +955,11 @@ onActivated(loadAll)
               </template>
             </el-table-column>
           </el-table>
+          </template>
         </el-card>
       </el-col>
     </el-row>
+    </template>
 
     <input ref="evFileInput" type="file" multiple hidden @change="evUploadFiles" />
 
@@ -629,6 +1064,8 @@ onActivated(loadAll)
 
         <div class="toolbar" style="margin-top: 18px">
           <el-button size="small" :disabled="evLoading" @click="evDiff && recheck(evDiff)">重新复核</el-button>
+          <el-button v-if="evDiff && !evDiff.resolved && evDiff.contract_no" size="small" type="warning" plain
+                     @click="urgeFromEvidence">记一次催办</el-button>
           <el-button v-if="evDiff && !evDiff.resolved" size="small" text @click="evDiff && resolve(evDiff)">手动标记已处理</el-button>
         </div>
       </template>
@@ -648,10 +1085,135 @@ onActivated(loadAll)
         </el-table>
       </div>
     </el-dialog>
+
+    <el-drawer v-model="cfgOpen" :title="`台账配置：${cfg?.name || ''}`" size="720px">
+      <div v-if="cfg" v-loading="cfgLoading" class="cfg-body">
+        <el-form label-width="52px" size="small">
+          <el-form-item label="名称"><el-input v-model="cfg.edit_name" /></el-form-item>
+        </el-form>
+        <div class="muted hint" style="margin: 2px 0 10px">
+          文件 {{ cfg.original_filename || '—' }} · {{ cfg.row_count }} 条合同行
+          <span v-if="cfg.updated_at"> · 更新于 {{ fmtTime(cfg.updated_at) }}</span>
+          。表头不是常见写法时，在这里指定每个工作表是「合同台账 / 结算 / 回款 / 忽略」，并给字段挑对应的那一列。
+        </div>
+        <el-collapse v-model="cfgExpanded">
+          <el-collapse-item v-for="s in cfg.sheets || []" :key="s.name" :name="s.name">
+            <template #title>
+              <b>{{ s.name }}</b>
+              <el-tag size="small" style="margin-left: 8px">{{ kindLabel(cfg.edit_sheet_map[s.name]) }}</el-tag>
+            </template>
+            <div class="toolbar" style="margin-bottom: 8px">
+              <span class="muted hint">工作表类型</span>
+              <el-select v-model="cfg.edit_sheet_map[s.name]" size="small" style="width: 150px">
+                <el-option v-for="o in KIND_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
+              </el-select>
+            </div>
+            <el-table :data="cfg.field_options" size="small" max-height="260">
+              <el-table-column prop="label" label="字段" width="118" />
+              <el-table-column label="对应表头（留空=自动识别）">
+                <template #default="{ row }">
+                  <el-select v-model="cfg.edit_column_map[s.name][row.key]" size="small" clearable filterable
+                             placeholder="自动识别" style="width: 100%">
+                    <el-option v-for="h in s.headers || []" :key="h" :label="h" :value="h" />
+                  </el-select>
+                </template>
+              </el-table-column>
+            </el-table>
+            <div v-if="s.sample_rows?.length" class="muted hint" style="margin-top: 6px; word-break: break-all">
+              样本行：{{ s.sample_rows[0].filter((x: any) => x !== null && x !== '').slice(0, 8).join(' / ') }}
+            </div>
+          </el-collapse-item>
+        </el-collapse>
+        <el-empty v-if="!(cfg.sheets || []).length" description="台账文件不在磁盘上或没有可读工作表" :image-size="60" />
+        <div class="toolbar" style="margin-top: 12px">
+          <el-button type="primary" :loading="cfgSaving" @click="saveLedgerConfig()">保存并重载</el-button>
+          <el-button @click="cfgOpen = false">关闭</el-button>
+        </div>
+      </div>
+    </el-drawer>
+
+    <el-drawer v-model="extOpen" title="外部明细（只读参考，不参与差异判定）" :size="isCompact() ? '100%' : '56%'">
+      <div class="toolbar" style="margin-bottom: 10px; align-items: center; gap: 8px">
+        <el-button type="primary" :loading="extUploading" @click="extInput?.click()">导入外部明细（xlsx / csv）</el-button>
+        <input ref="extInput" type="file" accept=".xlsx,.xlsm,.csv" hidden @change="uploadExternal" />
+        <el-input v-model="extColumnMap" size="small" placeholder='可选列映射 JSON，如 {"amount":"发生额"}' style="flex: 1; min-width: 220px" clearable />
+      </div>
+      <div class="muted hint" style="margin-bottom: 10px">
+        自动识别表头别名：合同号 / 客户（户名、对方单位）/ 金额（发生额、交易金额）/ 日期 / 摘要。导入后在「按客户 / 按期间」视角作为参考金额并列展示。
+      </div>
+      <el-table :data="extBatches" size="small" v-loading="extLoading" highlight-current-row
+                :current-row-key="extSelected" row-key="batch_no" @row-click="(r: any) => loadExtItems(r.batch_no)">
+        <el-table-column prop="batch_no" label="批次" width="160" />
+        <el-table-column prop="rows" label="行数" width="60" align="center" />
+        <el-table-column label="合计金额" width="120" align="right">
+          <template #default="{ row }">{{ money(row.total_amount) }}</template>
+        </el-table-column>
+        <el-table-column label="工作表" min-width="120" show-overflow-tooltip>
+          <template #default="{ row }">{{ (row.sheets || []).join(' · ') }}</template>
+        </el-table-column>
+        <el-table-column label="导入时间" width="140">
+          <template #default="{ row }">{{ row.created_at ? fmtTime(row.created_at).slice(5) : '—' }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="64">
+          <template #default="{ row }">
+            <el-button size="small" text type="danger" @click.stop="removeExtBatch(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template v-if="extItems.length">
+        <div class="sec-head" style="margin-top: 14px">
+          <div class="sec-title">批次明细</div>
+          <div class="sec-link">{{ extItems.length }} 行</div>
+        </div>
+        <el-table :data="extItems" size="small" max-height="360">
+          <el-table-column prop="sheet" label="工作表" width="90" show-overflow-tooltip />
+          <el-table-column prop="contract_no" label="合同号" width="130" show-overflow-tooltip />
+          <el-table-column prop="customer" label="客户" min-width="130" show-overflow-tooltip />
+          <el-table-column label="金额" width="110" align="right">
+            <template #default="{ row }">{{ money(row.amount) }}</template>
+          </el-table-column>
+          <el-table-column prop="biz_date" label="日期" width="96" />
+          <el-table-column prop="summary" label="摘要" min-width="140" show-overflow-tooltip />
+        </el-table>
+      </template>
+      <el-empty v-else-if="!extBatches.length" description="还没有导入外部明细" :image-size="60" />
+    </el-drawer>
+
+    <el-dialog v-model="tmOpen" :title="`试匹配：${tmLedger?.name || ''}`" width="580px">
+      <el-form label-width="72px" size="small">
+        <el-form-item label="合同编号"><el-input v-model="tmForm.contract_no" placeholder="如 XS-2026-0088" /></el-form-item>
+        <el-form-item label="客户名称"><el-input v-model="tmForm.customer" placeholder="按名称包含匹配" /></el-form-item>
+        <el-form-item label="合同金额"><el-input v-model="tmForm.amount" placeholder="如 350000" /></el-form-item>
+        <el-form-item label="货名"><el-input v-model="tmForm.goods" /></el-form-item>
+        <el-form-item label="船名"><el-input v-model="tmForm.vessel" /></el-form-item>
+        <el-form-item label="数量"><el-input v-model="tmForm.quantity" placeholder="如 5000 吨" /></el-form-item>
+      </el-form>
+      <div class="toolbar" style="margin-top: 4px">
+        <el-button type="primary" :loading="tmLoading" @click="runTestMatch()">试匹配</el-button>
+        <span class="muted hint">只读：不改台账，也不动档案</span>
+      </div>
+      <div v-if="tmResult" style="margin-top: 10px">
+        <el-alert v-if="!tmResult.count" type="info" :closable="false" title="没有命中的台账行" />
+        <el-table v-else :data="tmResult.matches" size="small" max-height="260">
+          <el-table-column prop="contract_no" label="合同编号" min-width="118" show-overflow-tooltip />
+          <el-table-column prop="customer" label="客户" min-width="140" show-overflow-tooltip />
+          <el-table-column prop="amount" label="金额" width="96" />
+          <el-table-column label="方式" width="80">
+            <template #default="{ row }">{{ row.method === 'contract_no' ? '编号确证' : row.method === 'contract_no_short' ? '短号兼容' : '内容' }}</template>
+          </el-table-column>
+          <el-table-column label="分数" width="64">
+            <template #default="{ row }">{{ Math.round(row.score * 100) }}%</template>
+          </el-table-column>
+        </el-table>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
 <style scoped>
+.ledger-ops { display: flex; flex-wrap: wrap; gap: 0 2px; }
+.ledger-ops .el-button { margin-left: 0; padding: 0 4px; }
+.cfg-body { display: flex; flex-direction: column; }
 .run-tags { display: flex; flex-wrap: wrap; gap: 4px; }
 .ev-card { background: var(--df-surface-2); border: 1px solid var(--df-line); border-radius: 16px;
   padding: 12px 14px; }
@@ -674,5 +1236,10 @@ onActivated(loadAll)
 .ev-miss-role { font-size: 13px; font-weight: 700; color: var(--el-color-danger); }
 .gap-bad { color: var(--el-color-danger); }
 .run-time { font-size: 11.5px; margin-top: 2px; }
+.changes-contracts { font-size: 12px; line-height: 1.9; }
+.inv-group { padding: 8px 10px; border-radius: 12px; border: 1px solid var(--df-line); background: var(--df-surface-2); margin-bottom: 8px; }
+.inv-head { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
+.inv-doc { display: flex; align-items: center; gap: 6px; }
+.inv-doc .el-button { padding: 0 2px; height: auto; }
 </style>
 

@@ -4,10 +4,11 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from backend.config import settings
 from backend.database import get_db
-from backend.models import ClassifyRule, FilenameRule, RenameTemplate
+from backend.models import Category, ClassifyRule, FilenameRule, RenameTemplate
 from backend.schemas import (
-    FieldDefinitionIn, FilenameRuleIn, RenameTemplateIn, RuleIn, SimulateRequest,
+    FieldDefinitionIn, FilenameRuleIn, HistorySimulateRequest, RenameTemplateIn, RuleIn, SimulateRequest,
 )
 from backend.services import field_defs, learning_eval, rules as rule_service
 from backend.services.learning import adopt, suggestions
@@ -102,23 +103,49 @@ def delete_template(tpl_id: int, db: Session = Depends(get_db)):
     return {"ok": True}
 
 
-# ---------- 文件名规则 ----------
-@router.get("/filename")
-def list_filename_rules(db: Session = Depends(get_db)):
-    return [{"id": r.id, "name": r.name, "regex": r.regex, "replacement": r.replacement,
-             "priority": r.priority, "enabled": r.enabled}
-            for r in db.query(FilenameRule).order_by(FilenameRule.priority).all()]
+# ---------- 文件名规则（清洗 clean / 直达 direct 共用一张表） ----------
+def _fname_out(r: FilenameRule) -> dict:
+    return {"id": r.id, "name": r.name, "kind": r.kind or "clean", "regex": r.regex,
+            "replacement": r.replacement, "category_id": r.category_id,
+            "document_type": r.document_type or "", "confidence": r.confidence,
+            "priority": r.priority, "enabled": r.enabled}
 
 
-@router.post("/filename")
-def create_filename_rule(req: FilenameRuleIn, db: Session = Depends(get_db)):
+def _validate_fname_rule(db: Session, req: FilenameRuleIn) -> None:
     import re
 
+    kind = (req.kind or "clean").strip() or "clean"
+    if kind not in ("clean", "direct"):
+        raise HTTPException(400, "规则类型只能是 clean（清洗）或 direct（直达分类）")
+    if not (req.regex or "").strip():
+        raise HTTPException(400, "匹配式不能为空")
     try:
         re.compile(req.regex)
     except re.error as e:
         raise HTTPException(400, f"正则不合法: {e}") from e
-    r = FilenameRule(**req.model_dump())
+    if kind == "direct":
+        if not (req.document_type or "").strip() and not req.category_id:
+            raise HTTPException(400, "直达规则需要指定单据类型或目标分类")
+        if req.category_id is not None and db.get(Category, req.category_id) is None:
+            raise HTTPException(400, "目标分类不存在")
+        if req.confidence is not None and not (0 < float(req.confidence) <= 1):
+            raise HTTPException(400, "置信度需在 0~1 之间")
+
+
+@router.get("/filename")
+def list_filename_rules(db: Session = Depends(get_db)):
+    rows = db.query(FilenameRule).order_by(FilenameRule.priority, FilenameRule.id).all()
+    return [_fname_out(r) for r in rows]
+
+
+@router.post("/filename")
+def create_filename_rule(req: FilenameRuleIn, db: Session = Depends(get_db)):
+    _validate_fname_rule(db, req)
+    data = req.model_dump()
+    data["kind"] = (data.get("kind") or "clean").strip() or "clean"
+    if data["kind"] == "direct":
+        data["replacement"] = ""
+    r = FilenameRule(**data)
     db.add(r)
     db.commit()
     return {"id": r.id}
@@ -129,13 +156,12 @@ def update_filename_rule(rule_id: int, req: FilenameRuleIn, db: Session = Depend
     r = db.get(FilenameRule, rule_id)
     if not r:
         raise HTTPException(404, "规则不存在")
-    import re
-
-    try:
-        re.compile(req.regex)
-    except re.error as e:
-        raise HTTPException(400, f"正则不合法: {e}") from e
-    for k, v in req.model_dump().items():
+    _validate_fname_rule(db, req)
+    data = req.model_dump()
+    data["kind"] = (data.get("kind") or "clean").strip() or "clean"
+    if data["kind"] == "direct":
+        data["replacement"] = ""
+    for k, v in data.items():
         setattr(r, k, v)
     db.commit()
     return {"ok": True}
@@ -192,27 +218,81 @@ def delete_field_definition(def_id: int, db: Session = Depends(get_db)):
 # ---------- 模拟器与学习 ----------
 @router.post("/simulate")
 def simulate(req: SimulateRequest, db: Session = Depends(get_db)):
-    hits = rule_service.preview(db, req.filename, req.text)
+    return _simulate_core(db, req.filename or "", req.text or "")
+
+
+def _simulate_core(db: Session, filename_in: str, text: str) -> dict:
+    """单份文档的规则试算（不调 AI、不落库）；模拟器与历史批量试算共用。"""
     from backend.services.classifier import classify
     from backend.services.fields import extract
 
-    ex = extract(req.filename, req.text, db=db)
-    cls = classify(db, req.filename, req.text, ex.values)
+    # 与真实流程同一口径：先清洗文件名，再看直达规则与识别规则
+    filename = rule_service.apply_filename_rules(db, filename_in)
+    direct = rule_service.match_direct_rule(db, filename)
+    hits = rule_service.preview(db, filename, text)
+    ex = extract(filename, text, db=db)
+    cls = classify(db, filename, text, ex.values)
     if cls.document_type:
-        ex = extract(req.filename, req.text, db=db, document_type=cls.document_type)
+        ex = extract(filename, text, db=db, document_type=cls.document_type)
     merged_fields = {**ex.values, **{k: v for k, v in cls.ai_fields.items() if k not in ex.values}}
-    field_issues = field_defs.validate_fields(
+    direct_hit = (cls.detail or {}).get("where") == "filename_rule"
+    # 直达规则是用户显式约定：不因必填字段缺失被拦回审核，与实际归档判定一致
+    field_issues = [] if direct_hit else field_defs.validate_fields(
         db, cls.document_type, merged_fields, target_status="archived", evidences=ex.evidence,
     )
+    decision = ("auto_archive" if cls.confidence >= settings.AUTO_ARCHIVE_THRESHOLD else
+                "review" if cls.confidence >= settings.REVIEW_THRESHOLD else "manual")
+    if not direct_hit and field_issues:
+        decision = "review"
     return {"rule_hits": hits,
+            "cleaned_filename": filename,
+            "direct_rule": ({"id": direct.rule.id, "name": direct.rule.name, "regex": direct.rule.regex,
+                             "category_id": direct.category_id, "document_type": direct.document_type,
+                             "confidence": direct.confidence} if direct is not None else None),
             "extracted": {k: [v[0], v[1]] for k, v in merged_fields.items()},
             "field_issues": field_issues,
             "result": {"document_type": cls.document_type, "category_id": cls.category_id,
                        "category_path": cls.category_path, "confidence": cls.confidence,
                        "detail": cls.detail, "ai_used": cls.ai_used, "sample_used": cls.sample_used},
-            "decision": ("review" if field_issues else
-                         "auto_archive" if cls.confidence >= 0.85 else
-                         "review" if cls.confidence >= 0.6 else "manual")}
+            "decision": decision}
+
+
+@router.post("/simulate-history")
+def simulate_history(req: HistorySimulateRequest | None = None, db: Session = Depends(get_db)):
+    """用当前规则对历史文档做批量试算（只读、不调 AI）：看新规则会改变多少结论。"""
+    from backend.models import Document, DocumentText
+
+    req = req or HistorySimulateRequest()
+    limit = max(1, min(int(req.limit or 200), 1000))
+    statuses = req.statuses or ["need_review", "pending", "failed"]
+    docs = (db.query(Document).filter(Document.status.in_(statuses))
+            .order_by(Document.id.desc()).limit(limit).all())
+    texts: dict[int, str] = {}
+    if docs:
+        for t in db.query(DocumentText).filter(DocumentText.document_id.in_([d.id for d in docs])).all():
+            texts[t.document_id] = t.text or ""
+    by_decision = {"auto": 0, "review": 0, "manual": 0}
+    by_rule: dict[str, int] = {}
+    mismatches: list[dict] = []
+    for d in docs:
+        res = _simulate_core(db, d.original_filename or "", texts.get(d.id, "")[:2000])
+        decision = res["decision"]
+        key = ("auto" if decision == "auto_archive"
+               else "review" if decision == "review" else "manual")
+        by_decision[key] += 1
+        hits = res.get("rule_hits") or []
+        if hits:
+            name = hits[0].get("name") or f"规则#{hits[0].get('rule_id')}"
+            by_rule[name] = by_rule.get(name, 0) + 1
+        sim_type = (res.get("result") or {}).get("document_type") or ""
+        if (d.document_type or "") != sim_type and len(mismatches) < 20:
+            mismatches.append({"id": d.id, "filename": d.original_filename or "",
+                               "current_type": d.document_type or "", "sim_type": sim_type,
+                               "decision": decision})
+    return {"total": len(docs), "by_decision": by_decision,
+            "by_rule": [{"name": k, "count": v} for k, v in
+                        sorted(by_rule.items(), key=lambda kv: -kv[1])],
+            "mismatches": mismatches}
 
 
 @router.get("/learning/suggestions")

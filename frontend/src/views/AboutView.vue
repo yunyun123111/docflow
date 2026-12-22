@@ -5,9 +5,9 @@
  * 页面背景带一层极淡斜向水印（非商业使用 · 指纹前 8 位），
  * 截图或录屏即可留存授权指纹，作为纠纷举证依据；工作区页面不加水印。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { Refresh, SuccessFilled, WarningFilled } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import BrandLogo from '../components/BrandLogo.vue'
 import http from '../api/client'
 import { BRAND_AUTHOR, OFFICIAL_RELEASES } from '../brand'
@@ -113,7 +113,61 @@ async function openLicense() {
   }
 }
 
+// ---------- 应用内更新（仅 Windows 打包桌面版） ----------
+const updProgress = ref<any>(null)
+let updTimer: any = null
+const updBusy = computed(() =>
+  ['downloading', 'verifying', 'ready', 'applying'].includes(updProgress.value?.state || ''))
+const updPct = computed(() => {
+  const p = updProgress.value
+  if (!p) return 0
+  if (['verifying', 'ready', 'applying'].includes(p.state)) return 100
+  if (p.total > 0) return Math.min(100, Math.round((Number(p.received || 0) / Number(p.total)) * 100))
+  return 0
+})
+const updStatusText = computed(() => {
+  const p = updProgress.value
+  if (!p) return ''
+  if (p.state === 'applying') return '正在退出并应用更新，程序将自动重启…'
+  if (p.state === 'ready') return '更新包已校验，即将重启并应用更新…'
+  return p.message || ''
+})
+
+async function pollUpdateProgress() {
+  clearTimeout(updTimer)
+  try {
+    updProgress.value = await http.get('/system/update/progress')
+  } catch { /* 进程即将退出时请求可能失败，忽略 */ }
+  const st = updProgress.value?.state
+  if (['downloading', 'verifying', 'ready', 'applying'].includes(st || '')) {
+    updTimer = setTimeout(pollUpdateProgress, 700)
+  } else if (st === 'error') {
+    ElMessage.error(updProgress.value?.message || '更新失败')
+  }
+}
+
+async function startAppUpdate() {
+  try {
+    await ElMessageBox.confirm(
+      '将下载更新包，校验通过后程序会自动退出、替换并重启。请先保存正在进行的操作。',
+      '下载并更新', { type: 'warning', confirmButtonText: '下载并更新', cancelButtonText: '取消' })
+  } catch { return }
+  const r: any = await http.post('/system/update/start')
+  updProgress.value = r
+  if (r.supported === false) {
+    ElMessage.info(r.message || '仅 Windows 打包桌面版支持应用内更新，请前往发布页下载')
+    return
+  }
+  if (r.error && r.state !== 'downloading') {
+    ElMessage.error(r.message || '无法开始更新')
+    return
+  }
+  ElMessage.info('已开始下载更新包')
+  pollUpdateProgress()
+}
+
 onMounted(load)
+onUnmounted(() => clearTimeout(updTimer))
 </script>
 
 <template>
@@ -180,6 +234,10 @@ onMounted(load)
               下载 {{ updateInfo.recommended_asset.name }}
               <span v-if="updateInfo.recommended_asset.size">（{{ formatBytes(updateInfo.recommended_asset.size) }}）</span>
             </el-button>
+            <el-button v-if="updateInfo.app_update_supported" size="small" type="success"
+                       :disabled="updBusy" @click="startAppUpdate">
+              下载并更新
+            </el-button>
             <el-button size="small" plain @click="openDownload(updateInfo.release_url)">前往发布页</el-button>
             <el-button v-if="!updateInfo.ignored" size="small" text
                        @click="ignoreVersion(updateInfo.latest_version)">
@@ -195,6 +253,15 @@ onMounted(load)
                        @click="openDownload(a.download_url)">
               {{ a.name }}<span v-if="a.size">（{{ formatBytes(a.size) }}）</span>
             </el-button>
+          </div>
+          <div v-if="updProgress && updProgress.state !== 'idle'" class="upd-progress">
+            <el-progress :percentage="updPct" :stroke-width="8" :show-text="updPct > 0"
+                         :status="updProgress.state === 'error' ? 'exception' : (['ready', 'applying'].includes(updProgress.state) ? 'success' : undefined)" />
+            <div class="hint" style="margin-top: 4px">
+              {{ updStatusText }}
+              <span v-if="updProgress.total">（{{ formatBytes(updProgress.received || 0) }} / {{ formatBytes(updProgress.total) }}）</span>
+              <span v-if="updProgress.state === 'applying'">即将重启，请稍候…</span>
+            </div>
           </div>
         </template>
       </el-alert>
@@ -333,6 +400,7 @@ onMounted(load)
 .upd-meta { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--df-ink-2); }
 .upd-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .asset-list { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.upd-progress { margin-top: 10px; max-width: 520px; }
 .release-notes { max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word;
   font-size: 12.5px; line-height: 1.6; color: var(--df-ink-2); background: var(--df-surface);
   border: 1px solid var(--df-line); border-radius: 8px; padding: 10px 12px; margin: 6px 0 0; }

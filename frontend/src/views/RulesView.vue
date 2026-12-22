@@ -31,6 +31,17 @@ const ruleEvalDialog = ref(false)
 const ruleEvalLoading = ref(false)
 const ruleEvalResult = ref<any>(null)
 const sim = ref<any>({ filename: '', text: '', result: null })
+const hist = ref<any>({ open: false, loading: false, result: null, limit: 200 })
+const DECISION_CN: Record<string, string> = { auto: '自动归档', review: '人工审核', manual: '人工判断' }
+async function runHistorySim() {
+  hist.value.loading = true
+  try {
+    hist.value.result = await http.post('/rules/simulate-history', { limit: hist.value.limit })
+    hist.value.open = true
+  } finally { hist.value.loading = false }
+}
+const fnameDialog = ref(false)
+const fnameForm = ref<any>({ name: '', kind: 'clean', regex: '', replacement: '', category_id: null, document_type: '', confidence: 0.99, priority: 100, enabled: true })
 
 async function loadCats() {
   tree.value = await http.get('/categories/tree')
@@ -131,14 +142,43 @@ async function addTemplate() {
 }
 async function delTemplate(t: any) { await http.delete(`/rules/templates/rename/${t.id}`); await loadTemplates() }
 
-async function addFname() {
-  const { value } = await ElMessageBox.prompt('正则 → 替换（用 | 分隔，替换可为空）', '新增文件名规则', { inputPlaceholder: '如：副本.*$|  或  \(1\)|' })
-  if (!value) return
-  const [regex, replacement = ''] = value.split('|')
-  await http.post('/rules/filename', { name: regex.slice(0, 20), regex, replacement, priority: 100, enabled: true })
+function newFname() {
+  fnameForm.value = { name: '', kind: 'clean', regex: '', replacement: '', category_id: null, document_type: '', confidence: 0.99, priority: 100, enabled: true }
+  fnameDialog.value = true
+}
+function editFname(r: any) {
+  fnameForm.value = {
+    id: r.id, name: r.name, kind: r.kind || 'clean', regex: r.regex, replacement: r.replacement || '',
+    category_id: r.category_id ?? null, document_type: r.document_type || '',
+    confidence: r.confidence ?? 0.99, priority: r.priority ?? 100, enabled: !!r.enabled,
+  }
+  fnameDialog.value = true
+}
+async function saveFname() {
+  const f = fnameForm.value
+  if (!f.name?.trim() || !f.regex?.trim()) { ElMessage.warning('名称与匹配式不能为空'); return }
+  if (f.kind === 'direct' && !f.document_type?.trim() && !f.category_id) {
+    ElMessage.warning('直达规则需要指定单据类型或目标分类'); return
+  }
+  const body: any = {
+    name: f.name.trim(), kind: f.kind, regex: f.regex, replacement: f.kind === 'direct' ? '' : (f.replacement || ''),
+    category_id: f.category_id ?? null, document_type: f.document_type || '',
+    confidence: f.kind === 'direct' ? f.confidence : null, priority: f.priority ?? 100, enabled: !!f.enabled,
+  }
+  if (f.id) await http.put(`/rules/filename/${f.id}`, body)
+  else await http.post('/rules/filename', body)
+  fnameDialog.value = false
   await loadFname()
 }
 async function delFname(r: any) { await http.delete(`/rules/filename/${r.id}`); await loadFname() }
+async function toggleFname(r: any) {
+  await http.put(`/rules/filename/${r.id}`, {
+    name: r.name, kind: r.kind || 'clean', regex: r.regex, replacement: r.replacement || '',
+    category_id: r.category_id ?? null, document_type: r.document_type || '',
+    confidence: r.confidence ?? null, priority: r.priority ?? 100, enabled: !r.enabled,
+  })
+  await loadFname()
+}
 
 async function runSim() {
   sim.value.result = await http.post('/rules/simulate', { filename: sim.value.filename, text: sim.value.text })
@@ -325,14 +365,37 @@ onActivated(refreshAll)
         </el-table>
       </el-tab-pane>
 
-      <el-tab-pane label="文件名清洗" name="fname">
-        <el-button size="small" @click="addFname">新增规则</el-button>
+      <el-tab-pane label="文件名规则" name="fname">
+        <div class="hint muted" style="margin-bottom: 8px">
+          <b>清洗规则</b>：入库识别前对文件名主体做正则替换（如去「副本」「(1)」）；<b>直达规则</b>：文件名命中（忽略大小写）即直接判为指定单据类型/分类并跳过 OCR 与 AI，置信度默认 0.99。两类规则按优先级从小到大依次判断。
+        </div>
+        <el-button size="small" type="primary" @click="newFname">新增规则</el-button>
         <el-table :data="fnameRules" size="small" style="margin-top: 10px">
-          <el-table-column prop="name" width="150" />
-          <el-table-column prop="regex" label="正则" />
-          <el-table-column prop="replacement" label="替换为" width="120" />
-          <el-table-column width="70">
-            <template #default="{ row }"><el-button size="small" text type="danger" @click="delFname(row)">删</el-button></template>
+          <el-table-column label="类型" width="86">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.kind === 'direct' ? 'success' : 'info'">{{ row.kind === 'direct' ? '直达' : '清洗' }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="name" label="名称" width="170" show-overflow-tooltip />
+          <el-table-column prop="regex" label="匹配正则" min-width="140" show-overflow-tooltip />
+          <el-table-column label="替换为 / 判定为" min-width="170" show-overflow-tooltip>
+            <template #default="{ row }">
+              <template v-if="row.kind === 'direct'">
+                {{ row.document_type || '-' }} → {{ flatCats.find(c => c.id === row.category_id)?.path || '按类型自动归类' }}
+                <span class="muted">（{{ row.confidence ?? 0.99 }}）</span>
+              </template>
+              <template v-else>{{ row.replacement === '' ? '（删除）' : row.replacement }}</template>
+            </template>
+          </el-table-column>
+          <el-table-column prop="priority" label="优先级" width="70" />
+          <el-table-column label="启用" width="64">
+            <template #default="{ row }"><el-switch :model-value="row.enabled" size="small" @change="toggleFname(row)" /></template>
+          </el-table-column>
+          <el-table-column width="104">
+            <template #default="{ row }">
+              <el-button size="small" text @click="editFname(row)">编辑</el-button>
+              <el-button size="small" text type="danger" @click="delFname(row)">删</el-button>
+            </template>
           </el-table-column>
         </el-table>
       </el-tab-pane>
@@ -455,7 +518,13 @@ onActivated(refreshAll)
         <el-input v-model="sim.filename" placeholder="文件名" style="margin-bottom: 8px" />
         <el-input v-model="sim.text" type="textarea" :rows="6" placeholder="粘贴文档正文，测试规则命中与置信度" style="margin-bottom: 8px" />
         <el-button type="primary" @click="runSim">模拟识别</el-button>
+        <el-button :loading="hist.loading" @click="runHistorySim">历史文档试算</el-button>
+        <div class="sim-note">历史文档试算：用当前规则对最近的待审核 / 待整理 / 失败文档批量跑一遍（不调用 AI、不改动任何数据），看规则调整会影响多少结论。</div>
         <template v-if="sim.result">
+          <el-alert v-if="sim.result.cleaned_filename && sim.result.cleaned_filename !== sim.filename" style="margin-top: 10px" type="info" :closable="false"
+                    :title="`文件名清洗后：${sim.result.cleaned_filename}`" />
+          <el-alert v-if="sim.result.direct_rule" style="margin-top: 8px" type="success" :closable="false"
+                    :title="`命中文件名直达规则「${sim.result.direct_rule.name}」：跳过 OCR 与 AI`" />
           <el-alert style="margin-top: 10px" :closable="false" :type="(sim.result.field_issues || []).length ? 'warning' : 'success'">
             类型：<b>{{ sim.result.result.document_type }}</b> ·
             分类：{{ sim.result.result.category_path || '-' }} ·
@@ -488,6 +557,65 @@ onActivated(refreshAll)
         </template>
       </el-tab-pane>
     </el-tabs>
+
+    <el-dialog v-model="hist.open" title="历史文档试算结果" width="760px">
+      <template v-if="hist.result">
+        <el-alert :closable="false" type="info" style="margin-bottom: 10px"
+                  :title="`共试算 ${hist.result.total} 份：自动归档 ${hist.result.by_decision.auto} · 人工审核 ${hist.result.by_decision.review} · 人工判断 ${hist.result.by_decision.manual}`" />
+        <div class="hist-sec">命中规则分布</div>
+        <el-table :data="hist.result.by_rule" size="small" empty-text="没有命中任何识别规则">
+          <el-table-column prop="name" label="规则" />
+          <el-table-column prop="count" label="命中份数" width="100" />
+        </el-table>
+        <div class="hist-sec">与当前类型不一致（最多列 20 条）</div>
+        <el-table :data="hist.result.mismatches" size="small" empty-text="类型全部一致">
+          <el-table-column prop="filename" label="文件" min-width="200" show-overflow-tooltip />
+          <el-table-column prop="current_type" label="当前类型" width="120" />
+          <el-table-column prop="sim_type" label="试算类型" width="120" />
+          <el-table-column label="试算结论" width="100">
+            <template #default="{ row }">{{ DECISION_CN[row.decision] || row.decision }}</template>
+          </el-table-column>
+        </el-table>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="fnameDialog" :title="fnameForm.id ? '编辑文件名规则' : '新增文件名规则'" width="540px">
+      <el-form label-width="96px">
+        <el-form-item label="规则类型">
+          <el-radio-group v-model="fnameForm.kind">
+            <el-radio value="clean">清洗（正则替换）</el-radio>
+            <el-radio value="direct">直达（直接判类型/分类）</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="名称"><el-input v-model="fnameForm.name" placeholder="如：销售合同编码 或 去副本后缀" /></el-form-item>
+        <el-form-item :label="fnameForm.kind === 'direct' ? '文件名匹配' : '匹配正则'">
+          <el-input v-model="fnameForm.regex" :placeholder="fnameForm.kind === 'direct' ? '如：^SJWLXS 或 SJWLXS' : '如：副本|\\(\\d+\\)$'" />
+          <div class="hint muted" style="margin-top: 4px">
+            {{ fnameForm.kind === 'direct' ? '在文件名中搜索（忽略大小写），命中即直达，不解析不 OCR 不调 AI' : '对文件名主体（不含扩展名）做替换，替换为空表示删除匹配段' }}
+          </div>
+        </el-form-item>
+        <template v-if="fnameForm.kind === 'direct'">
+          <el-form-item label="判为类型">
+            <el-select v-model="fnameForm.document_type" clearable filterable allow-create default-first-option placeholder="如：销售合同" style="width: 220px">
+              <el-option v-for="t in DOC_TYPE_OPTIONS" :key="t" :label="t" :value="t" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="归入分类">
+            <el-select v-model="fnameForm.category_id" clearable filterable placeholder="留空则按类型自动归类" style="width: 280px">
+              <el-option v-for="c in flatCats" :key="c.id" :label="c.path" :value="c.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="置信度"><el-slider v-model="fnameForm.confidence" :min="0.5" :max="1" :step="0.01" show-input /></el-form-item>
+        </template>
+        <el-form-item v-else label="替换为"><el-input v-model="fnameForm.replacement" placeholder="留空表示删除匹配到的部分" /></el-form-item>
+        <el-form-item label="优先级"><el-input-number v-model="fnameForm.priority" :min="1" :max="999" /><span class="hint muted" style="margin-left: 8px">数字越小越先判断</span></el-form-item>
+        <el-form-item label="启用"><el-switch v-model="fnameForm.enabled" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="fnameDialog = false">取消</el-button>
+        <el-button type="primary" @click="saveFname">保存</el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="ruleDialog" :title="ruleForm.id ? '编辑规则' : '新增规则'" width="520px">
       <el-form label-width="90px">
@@ -597,4 +725,5 @@ onActivated(refreshAll)
 <style scoped>
 .cat-row { display: flex; justify-content: space-between; align-items: center; width: 100%; padding-right: 8px; }
 .sim-note { margin-top: 6px; font-size: 12px; color: var(--df-muted); }
+.hist-sec { margin: 12px 0 6px; font-size: 13px; font-weight: 600; }
 </style>

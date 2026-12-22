@@ -53,6 +53,36 @@ async function repairAll() {
   for (const a of fixable.value) await repair(a)
 }
 
+// 重新关联：先 dry_run 预览，确认后真正执行
+const relocating = ref(false)
+const relocateOpen = ref(false)
+const relocatePreview = ref<any>(null)
+
+async function openRelocate() {
+  relocating.value = true
+  try {
+    relocatePreview.value = await http.post('/documents/relocate', { dry_run: true, by_hash: true })
+    relocateOpen.value = true
+  } finally {
+    relocating.value = false
+  }
+}
+
+const relocateStatusText: Record<string, string> = { relinked: '可找回', ambiguous: '待定', unresolved: '未找到' }
+
+async function confirmRelocate() {
+  relocating.value = true
+  try {
+    const r: any = await http.post('/documents/relocate', { by_hash: true })
+    ElMessage.success(`已重新关联 ${r.relinked} 份文件（待定 ${r.ambiguous}，未找到 ${r.unresolved}）`)
+    relocateOpen.value = false
+    await run(false)
+    emit('changed')
+  } finally {
+    relocating.value = false
+  }
+}
+
 onMounted(() => { if (props.autoRun) run(false) })
 defineExpose({ run })
 </script>
@@ -69,6 +99,9 @@ defineExpose({ run })
       <el-checkbox v-if="!dense" v-model="showOk" size="small">显示正常项（{{ hiddenOk }}）</el-checkbox>
       <el-button size="small" @click="run(true)">快速检查</el-button>
       <el-button size="small" type="primary" plain @click="run(false)">完整检查</el-button>
+      <el-button size="small" :loading="relocating && !relocateOpen" @click="openRelocate()">
+        重新关联失效文件
+      </el-button>
       <el-button v-if="fixable.length" size="small" type="warning" :loading="!!fixing" @click="repairAll()">
         一键修复全部（{{ fixable.length }}）
       </el-button>
@@ -89,6 +122,32 @@ defineExpose({ run })
       <el-button v-if="it.fix" size="small" type="warning" plain :loading="fixing === it.fix"
                  @click="repair(it.fix)">修复</el-button>
     </div>
+
+    <el-dialog v-model="relocateOpen" title="重新关联失效文件" width="720px" append-to-body>
+      <template v-if="relocatePreview">
+        <el-alert type="info" :closable="false" show-icon style="margin-bottom: 10px"
+          :title="`共检查 ${relocatePreview.checked} 条失效记录，扫描 ${relocatePreview.scanned} 个文件：可找回 ${relocatePreview.relinked}，待定 ${relocatePreview.ambiguous}，未找到 ${relocatePreview.unresolved}`" />
+        <el-table v-if="relocatePreview.items?.length" :data="relocatePreview.items" size="small" max-height="360">
+          <el-table-column prop="current_filename" label="文件名" min-width="180" show-overflow-tooltip />
+          <el-table-column label="结果" width="86">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.status === 'relinked' ? 'success' : row.status === 'ambiguous' ? 'warning' : 'info'">
+                {{ relocateStatusText[row.status] || row.status }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="新位置 / 候选" min-width="280" show-overflow-tooltip>
+            <template #default="{ row }">{{ row.new_path || (row.candidates || []).join('；') || '—' }}</template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-else description="没有需要重新关联的文件" :image-size="60" />
+      </template>
+      <template #footer>
+        <el-button @click="relocateOpen = false">取消</el-button>
+        <el-button type="primary" :loading="relocating" :disabled="!relocatePreview?.relinked"
+                   @click="confirmRelocate()">确认关联（{{ relocatePreview?.relinked ?? 0 }}）</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 

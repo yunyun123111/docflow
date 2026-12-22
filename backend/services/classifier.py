@@ -17,7 +17,7 @@ from backend.services.confidence import combine, field_coverage
 from backend.services.fields import FIELD_COMPANY, FIELD_CONTRACT_NO, FIELD_COUNTERPARTY, _same_company
 from backend.services.memory import (field_names, loads, match_sample, match_template,
                                      record_sample_usage, record_template_usage)
-from backend.services.rules import RuleHit, evaluate, header_span
+from backend.services.rules import DirectHit, RuleHit, evaluate, header_span, match_direct_rule
 from backend.services.text_norm import normalize_for_match
 
 DOC_STOP = {"其他"}
@@ -133,8 +133,36 @@ def _merge_ai_fields(local: dict, ai_fields: dict) -> dict:
     return merged
 
 
+def _direct_classification(db: Session, filename: str, text: str, direct: DirectHit) -> Classification:
+    """文件名直达规则命中：用户显式约定的最短通道，不再看关键词/样例/AI。"""
+    cat = db.get(Category, direct.category_id) if direct.category_id else None
+    doc_type = direct.document_type or (cat.name if cat else "")
+    category_id = (cat.id if cat else None) or _category_by_name(db, doc_type)
+    if category_id is None and doc_type:
+        head, _end = header_span(text or "")
+        category_id = _category_by_title(db, filename, head)
+    path_name = ""
+    if category_id:
+        c = db.get(Category, category_id)
+        path_name = c.path if c else ""
+    detail = {"where": "filename_rule", "rule_id": direct.rule.id,
+              "rule_name": direct.rule.name, "rule_pattern": direct.rule.regex}
+    return Classification(
+        document_type=doc_type or "其他", category_id=category_id, category_path=path_name,
+        confidence=round(direct.confidence, 4), detail=detail,
+        rule_hits=[{"rule_id": direct.rule.id, "name": direct.rule.name,
+                    "score": direct.confidence, "where": "title"}],
+        ai_used=False, sample_used=False, ai_fields={},
+    )
+
+
 def classify(db: Session, filename: str, text: str, extracted: dict, *,
              rules_override=None, allow_ai: bool = True) -> Classification:
+    if rules_override is None:
+        # 直达规则最先生效：命中即定性，不进入下面的评分/AI 通道
+        direct = match_direct_rule(db, filename)
+        if direct is not None:
+            return _direct_classification(db, filename, text, direct)
     hits = evaluate(db, filename, text, rules_override=rules_override)
     rule_hit: RuleHit | None = hits[0] if hits else None
     rule_score = rule_hit.score if rule_hit else 0.0

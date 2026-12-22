@@ -5,7 +5,7 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from backend.config import settings
+from backend.config import ARCHIVE_TEMPLATE_PRESETS, settings
 from backend.services import selfcheck
 from backend.schemas import SettingsIn
 
@@ -18,6 +18,7 @@ def _out() -> dict:
         "recycle_root": str(settings.recycle_root), "backup_root": str(settings.backup_root),
         "ledger_root": str(settings.ledger_root), "sample_root": str(settings.sample_root),
         "archive_template": settings.ARCHIVE_TEMPLATE, "rename_template": settings.RENAME_TEMPLATE,
+        "archive_template_presets": ARCHIVE_TEMPLATE_PRESETS,
         "auto_archive_threshold": settings.AUTO_ARCHIVE_THRESHOLD,
         "review_threshold": settings.REVIEW_THRESHOLD,
         "weights": settings.confidence_weights(),

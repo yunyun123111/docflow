@@ -136,13 +136,51 @@ def evaluate(db: Session, filename: str, text: str, *,
     return hits
 
 
+@dataclass
+class DirectHit:
+    """文件名直达规则命中：不进 OCR / 规则 / 样例 / AI，直接定性。"""
+    rule: FilenameRule
+    document_type: str
+    category_id: int | None
+    confidence: float
+
+
+DEFAULT_DIRECT_CONFIDENCE = 0.99
+
+
 def apply_filename_rules(db: Session, name: str) -> str:
-    for fr in db.query(FilenameRule).filter(FilenameRule.enabled.is_(True)).order_by(FilenameRule.priority).all():
+    """清洗规则：按 priority 升序逐条 regex 替换文件名主体（只作用于 kind=clean）。"""
+    rows = (db.query(FilenameRule)
+            .filter(FilenameRule.enabled.is_(True),
+                    (FilenameRule.kind == "clean") | (FilenameRule.kind.is_(None)) | (FilenameRule.kind == ""))
+            .order_by(FilenameRule.priority, FilenameRule.id).all())
+    for fr in rows:
         try:
-            name = re.sub(fr.regex, fr.replacement, name)
+            name = re.sub(fr.regex, fr.replacement or "", name)
         except re.error:
             continue
     return name
+
+
+def match_direct_rule(db: Session, filename: str) -> DirectHit | None:
+    """直达规则：文件名命中即返回第一个（priority 升序、忽略大小写）；非法正则跳过。"""
+    if not filename:
+        return None
+    rows = (db.query(FilenameRule)
+            .filter(FilenameRule.enabled.is_(True), FilenameRule.kind == "direct")
+            .order_by(FilenameRule.priority, FilenameRule.id).all())
+    for fr in rows:
+        if not fr.regex:
+            continue
+        rx = _compile_regex(fr.regex)
+        if rx is None:
+            continue
+        if rx.search(filename):
+            conf = float(fr.confidence) if fr.confidence is not None else DEFAULT_DIRECT_CONFIDENCE
+            return DirectHit(rule=fr, document_type=(fr.document_type or "").strip(),
+                             category_id=fr.category_id,
+                             confidence=max(0.0, min(1.0, conf)))
+    return None
 
 
 def preview(db: Session, filename: str, text: str) -> list[dict]:
