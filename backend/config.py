@@ -20,7 +20,7 @@ RES_DIR = Path(str(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent.
 # BASE_DIR：可写数据根。打包后落在 %LOCALAPPDATA%\DocFlow，换 exe 不丢数据、不需要管理员权限
 _HOME = RES_DIR if not IS_FROZEN else Path(os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA') or str(Path.home())) / 'DocFlow'
 BASE_DIR = Path(os.environ.get('DOCFLOW_HOME') or str(_HOME))
-VERSION = '2.9.1'
+VERSION = '2.9.2'
 
 # 归档结构模板预设（沿用旧版 5 个内置建议的语义，占位符映射为 DocFlow 命名契约支持的写法）
 # 只供设置页一键选择；实际生效值仍写入 ARCHIVE_TEMPLATE，可自由改成自定义模板。

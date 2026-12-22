@@ -11,6 +11,9 @@ const cats = ref<any[]>([])
 const metrics = ref<any>(null)
 const suggestions = ref<any[]>([])
 const snapshots = ref<any[]>([])
+const namingPatterns = ref<any[]>([])
+const namingLoading = ref(false)
+const namingBackfilling = ref(false)
 const sampleLoading = ref(false)
 const tplLoading = ref(false)
 const learning = ref(false)
@@ -39,6 +42,50 @@ async function loadCats() { cats.value = await http.get('/categories/flat') as a
 async function loadMetrics() { metrics.value = await http.get('/memory/metrics') as any }
 async function loadSuggestions() { suggestions.value = await http.get('/rules/learning/suggestions') as any }
 async function loadSnapshots() { snapshots.value = await http.get('/memory/snapshots') as any }
+async function loadNaming() {
+  namingLoading.value = true
+  try { namingPatterns.value = await http.get('/memory/naming') as any } finally { namingLoading.value = false }
+}
+
+const NAMING_SOURCE_CN: Record<string, string> = { rename: '手改重命名', backfill: '历史回填', manual: '手动改写' }
+
+async function runNamingBackfill() {
+  namingBackfilling.value = true
+  try {
+    const r: any = await http.post('/memory/naming/backfill')
+    const skipped = Object.entries(r.skipped || {}).map(([k, v]) => `${k} ${v} 份`).join('，')
+    ElMessage.success(`已扫描 ${r.scanned} 份归档文件，新学到 ${r.created} 条命名格式` + (skipped ? `；跳过：${skipped}` : ''))
+    await loadNaming()
+  } finally { namingBackfilling.value = false }
+}
+
+async function toggleNaming(row: any) {
+  await http.patch(`/memory/naming/${row.id}`, { enabled: row.enabled })
+  await loadNaming()
+}
+
+async function editNaming(row: any) {
+  const { value } = await ElMessageBox.prompt(
+    '可用占位符：{date} {contract_no} {amount} {company} {counterparty} {doc_no} {title} {type} {category} {year} {month}；公司可用 :short、金额可用 :int/:round、日期可用 :dashed/:cn。',
+    `「${row.document_type || '通用'}」的命名格式`, {
+      inputValue: row.pattern,
+      inputPattern: /\{[^{}]+\}/,
+      inputErrorMessage: '至少包含一个占位符，例如 {contract_no}_{date}',
+    }).catch(() => ({ value: null }))
+  if (value === null || !String(value).trim()) return
+  await http.patch(`/memory/naming/${row.id}`, { pattern: String(value).trim() })
+  ElMessage.success('命名格式已更新，后续同类文件按新格式命名')
+  await loadNaming()
+}
+
+async function removeNaming(row: any) {
+  try {
+    await ElMessageBox.confirm(`删除「${row.document_type || '通用'}」的命名格式「${row.pattern}」？该类型会回到按类型模板或默认模板命名。`, '删除命名格式', { type: 'warning' })
+  } catch { return }
+  await http.delete(`/memory/naming/${row.id}`)
+  ElMessage.success('已删除')
+  await loadNaming()
+}
 
 async function evaluateSuggestion(s: any) {
   const candidate = {
@@ -179,7 +226,7 @@ async function removeTemplate(row: any) {
   await loadTemplates()
 }
 
-function refreshAll() { loadCats(); loadSamples(); loadTemplates(); loadMetrics(); loadSuggestions(); loadSnapshots() }
+function refreshAll() { loadCats(); loadSamples(); loadTemplates(); loadMetrics(); loadSuggestions(); loadSnapshots(); loadNaming() }
 onMounted(refreshAll)
 onActivated(refreshAll)
 </script>
@@ -379,6 +426,47 @@ onActivated(refreshAll)
     <el-empty v-if="!tplLoading && !templates.length" description="暂无模板——确认归档后会在这里自动生成" :image-size="60" />
   </el-card>
 
+  <el-card shadow="never" class="mb14">
+    <template #header>
+      <div class="head">
+        <span>已学到的命名格式（重命名自动学习 · 命名记忆）</span>
+        <el-button size="small" :loading="namingBackfilling" @click="runNamingBackfill">从历史归档文件名回填</el-button>
+      </div>
+    </template>
+    <div class="desc">
+      在文档库或审核页<strong>手动改一次文件名</strong>，系统就会从你改好的名字里反推命名格式（例如 <code>{contract_no}_{date}</code>），
+      按单据类型记一票；以后同类型的新文件自动按<strong>票数最高</strong>的格式命名，优先级高于「按类型模板」和默认模板。
+      已经手动改过名的历史归档，可点右上角「从历史归档文件名回填」一并学会。表格里可停用、改写或删除格式。
+    </div>
+    <el-table :data="namingPatterns" size="small" v-loading="namingLoading">
+      <el-table-column label="单据类型" width="130">
+        <template #default="{ row }">{{ row.document_type || '通用' }}</template>
+      </el-table-column>
+      <el-table-column label="命名格式" min-width="220">
+        <template #default="{ row }">
+          <span class="mono">{{ row.pattern }}</span>
+          <el-tag v-if="row.is_active" size="small" type="success" class="ml6">当前生效</el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column prop="preview" label="示例（最近一次）" min-width="220" show-overflow-tooltip />
+      <el-table-column prop="support" label="票数" width="70" />
+      <el-table-column prop="usage_count" label="已命名" width="80" />
+      <el-table-column label="来源" width="105">
+        <template #default="{ row }">{{ NAMING_SOURCE_CN[row.source] || row.source }}</template>
+      </el-table-column>
+      <el-table-column label="启用" width="70">
+        <template #default="{ row }"><el-switch v-model="row.enabled" size="small" @change="toggleNaming(row)" /></template>
+      </el-table-column>
+      <el-table-column label="操作" width="125">
+        <template #default="{ row }">
+          <el-button size="small" text @click="editNaming(row)">改格式</el-button>
+          <el-button size="small" text type="danger" @click="removeNaming(row)">删</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+    <el-empty v-if="!namingLoading && !namingPatterns.length" description="还没有学到的命名格式：手动改一次文件名，或点「从历史归档文件名回填」" :image-size="60" />
+  </el-card>
+
   <el-dialog v-model="featureDialog" title="这份样本学到的版式特征" width="640px">
     <template v-if="features">
       <div class="muted small mb8">
@@ -463,4 +551,6 @@ onActivated(refreshAll)
 .muted { color: var(--df-muted); }
 .lbl { font-size: 12px; font-weight: 650; color: var(--df-ink); margin-bottom: 6px; }
 .tags { display: flex; flex-wrap: wrap; gap: 2px; max-height: 160px; overflow: auto; }
+.ml6 { margin-left: 6px; }
+code { font-size: 12px; padding: 0 4px; border-radius: 4px; background: var(--df-line); }
 </style>
