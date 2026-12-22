@@ -241,3 +241,17 @@ def test_release_notice_number_is_not_contract_no():
 def test_labeled_date_beats_earlier_plain_date():
     ex = F.extract("单据.pdf", "备注：2026-01-01\n签订日期：2026-03-05\n")
     assert _v(ex, F.FIELD_DATE) == "2026-03-05", ex.values
+
+
+def test_mixed_width_brackets_do_not_truncate_contract_no():
+    """OCR 把「（00)」读成全角左、半角右时，括号合计判断，不能把编号截成 SJWLXS。"""
+    ex = F.extract("扫描全能王 2026-12-10 16.36.pdf",
+                   "矿石销售合同\n合同编号：SJWLXS（00)-2026-YC0721\n签约时间：2026-12-08\n")
+    assert _v(ex, F.FIELD_CONTRACT_NO) == "SJWLXS（00)-2026-YC0721", ex.values
+
+
+def test_sign_time_label_beats_filename_date():
+    """扫描件文件名里的拍摄日期与正文「签约时间」同分时，签约时间优先。"""
+    ex = F.extract("扫描全能王 2026-12-10 16.36.pdf",
+                   "矿石销售合同\n合同编号：SJWLXS（00)-2026-YC0721\n签约时间：2026-12-08\n")
+    assert _v(ex, F.FIELD_DATE) == "2026-12-08", ex.values

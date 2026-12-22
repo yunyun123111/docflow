@@ -74,6 +74,7 @@ hiddenimports += [
     "clr",
 ]
 hiddenimports += collect_submodules("webview")
+hiddenimports += collect_submodules("pystray")
 hiddenimports += collect_submodules("rapidocr_onnxruntime")
 
 datas = [(os.path.join(ROOT, "frontend", "dist"), os.path.join("frontend", "dist"))]
@@ -83,6 +84,10 @@ for _lic in ("LICENSE", "LICENSE.zh.txt"):
     _lic_path = os.path.join(ROOT, _lic)
     if os.path.exists(_lic_path):
         datas.append((_lic_path, "."))
+# 系统托盘图标（desktop_app._tray_image 从 RES_DIR 读取；缺失时会现画一个）
+_app_icon = os.path.join(ROOT, "packaging", "app.png")
+if os.path.exists(_app_icon):
+    datas.append((_app_icon, "."))
 datas += collect_data_files("rapidocr_onnxruntime")      # *.onnx 模型 + default_config.yaml
 datas += collect_data_files("webview")                   # win32 JS/C# 资源
 datas += collect_data_files("pythonnet")

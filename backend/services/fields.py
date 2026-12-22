@@ -60,7 +60,8 @@ _DATE_RE = re.compile(r"(?<![0-9A-Za-z])(20\d{2})\s*[-/._年]*\s*(\d{1,2})\s*[-/
 # 截止/交货/有效期里的日期不是单据日期：「提货方应在2027年1月8日前提完货物」曾被当成出具日期
 _DATE_AVOID_RE = re.compile(r"截止|前提完|应在|提货期|交货期|有效期|到期|之前提完|限于")
 _DATE_LABEL_HEAD_RE = re.compile(
-    r"(?:签订日期|签约日期|签署日期|开票日期|出单日期|签发日期|制单日期|日期|Date)\s*[：:]?", re.I)
+    r"(?:签订日期|签约日期|签署日期|开票日期|出单日期|签发日期|制单日期"
+    r"|签订时间|签约时间|签署时间|开票时间|出单时间|签发时间|制单时间|日期|Date)\s*[：:]?", re.I)
 # 扫描件文件名最常见的就是 20260512_xxx.pdf。紧凑式必须独立成串：前后再接字母数字就
 # 不是日期，否则合同号 XS20260801 里的数字会被读成 2026-08-01。
 _DATE_COMPACT_RE = re.compile(r"(?<![0-9A-Za-z])(20\d{2})(\d{2})(\d{2})(?![0-9A-Za-z])")
@@ -171,9 +172,14 @@ _NO_TRIM = "（(-—–_/．.·#、,，:：的 \t"
 
 def _clean_no(raw: str) -> str:
     s = (raw or "").strip().rstrip(_NO_TRIM)
-    for open_c, close_c in (("（", "）"), ("(", ")")):
-        if s.count(open_c) > s.count(close_c):
-            s = s[: s.rfind(open_c)].rstrip(_NO_TRIM)
+    # 全/半角括号要合计判断：OCR 常把「（00)」这种混搭括号读出来，
+    # 分开数会让「（」显得没闭合，把 SJWLXS（00)-2026-YC0721 截成 SJWLXS。
+    opens = s.count("（") + s.count("(")
+    closes = s.count("）") + s.count(")")
+    if opens > closes:
+        cut = max(s.rfind("（"), s.rfind("("))
+        if cut > 0:
+            s = s[:cut].rstrip(_NO_TRIM)
     return s
 
 

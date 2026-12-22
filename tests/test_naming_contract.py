@@ -191,3 +191,24 @@ def test_detail_exposes_naming_preview_and_explain(client, db, tmp_base):
     assert body["naming"]["pattern"]
     assert isinstance(body["naming"]["explain"], list)
     assert all({"token", "value", "reason"} <= set(i) for i in body["naming"]["explain"])
+
+
+# ---------------- 扫描件原名噪声 ----------------
+
+def test_scanner_filename_title_is_dropped():
+    fields = {FIELD_DATE: ("2026-12-08", 0.92),
+              FIELD_CONTRACT_NO: ("SJWLXS（00)-2026-YC0721", 0.92)}
+    out = naming.render_name("{date}_{contract_no}_{title}", fields, ".pdf",
+                             original="扫描全能王 2026-12-10 16.36.pdf", now=NOW)
+    assert out == "20261208_SJWLXS（00)-2026-YC0721.pdf", out
+
+
+def test_scanner_prefix_variants_cleaned():
+    for raw in ("扫描全能王 2026-12-10 16.36.pdf", "CamScanner 2026-12-10 16.36.pdf",
+                "夸克扫描王_20261210_1636.pdf", "2026年12月10日 16.36.pdf"):
+        assert naming._title_value(raw, "", ()) == "", raw
+
+
+def test_business_title_numbers_are_kept():
+    """普通业务名里的数字（比如「12.09」）不是扫描时间，不能被误删。"""
+    assert naming._title_value("瑞虎 5000吨 货权 12.09 陕建.pdf", "", ()) == "瑞虎 5000吨 货权 12.09 陕建"

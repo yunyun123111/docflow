@@ -197,4 +197,4 @@ DocFlow 作为重构版，在安全默认值、完整备份/换机恢复、整�
 | 工程-2 | 死配置排查 | ✅ 已完成 | v2.7.4 及后续各批随功能接线复核 |
 | 工程-3 | 文档同步 | ✅ 已完成 | v2.9.0：DESIGN.md / 开发计划 / README / 本报告 |
 
-**验证**：`python -m pytest tests -q` → `525 passed`；`cd frontend && npm run build` → 通过（vue-tsc + vite）。
+**验证**：`python -m pytest tests -q` → `534 passed`（v2.9.1 含扫描件命名修复与托盘 9 项新增用例）；`cd frontend && npm run build` → 通过（vue-tsc + vite）。

@@ -18,4 +18,5 @@ pytest>=8.0
 
 # 桌面版 / 打包（只在需要产出 DocFlow.exe 时安装）
 pywebview>=5.1
+pystray>=0.19
 pyinstaller>=6.10

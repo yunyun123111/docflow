@@ -65,15 +65,18 @@ class _Event:
         self.handlers.append(fn)
         return self
 
-    def fire(self):
+    def fire(self, *args, **kwargs):
+        results = []
         for fn in self.handlers:
-            fn()
+            results.append(fn(*args, **kwargs))
+        return results
 
 
 class _Events:
     def __init__(self):
         self.loaded = _Event()
         self.closed = _Event()
+        self.closing = _Event()
 
 
 class _FakeWindow:
@@ -82,6 +85,11 @@ class _FakeWindow:
         self.events = _Events()
         self.exposed: list[str] = []
         self.loaded_urls: list[str] = []
+        self.hidden = False
+        self.shown = False
+        self.restored = False
+        self.destroyed = False
+        self.closing_results: list = []
 
     def expose(self, *fns):
         self.exposed.extend(f.__name__ for f in fns)
@@ -92,6 +100,23 @@ class _FakeWindow:
 
     def evaluate_js(self, script):
         return None
+
+    def hide(self):
+        self.hidden = True
+
+    def show(self):
+        self.hidden = False
+        self.shown = True
+
+    def restore(self):
+        self.restored = True
+
+    def destroy(self):
+        # 真 pywebview 里关闭/销毁窗口都会先触发 closing；返回 False 会取消销毁
+        self.closing_results = self.events.closing.fire()
+        if False in self.closing_results:
+            return
+        self.destroyed = True
 
 
 class _FakeServer:
@@ -132,6 +157,7 @@ def fake_webview(monkeypatch, tmp_path):
     monkeypatch.setattr("desktop_app.apply_webview_flags", lambda: "")
     monkeypatch.setattr("backend.config.BASE_DIR", tmp_path, raising=False)
     monkeypatch.delenv("DOCFLOW_SHELL", raising=False)
+    monkeypatch.setenv("DOCFLOW_TRAY", "0")      # 默认关闭真实托盘，托盘行为用例单独开
     return created
 
 
@@ -294,6 +320,7 @@ def test_run_window_defer_start_shows_splash_then_loads_url(monkeypatch, tmp_pat
     monkeypatch.setattr("desktop_app.apply_webview_flags", lambda: "")
     monkeypatch.setattr("backend.config.BASE_DIR", tmp_path, raising=False)
     monkeypatch.delenv("DOCFLOW_SHELL", raising=False)
+    monkeypatch.setenv("DOCFLOW_TRAY", "0")
     monkeypatch.setattr(desktop_app, "wait_ready", lambda url, timeout=90, log=None: True)
 
     server = _FakeServer(port=18888)
@@ -403,3 +430,115 @@ def test_serve_runs_without_opening_a_browser(argument, opens_browser, monkeypat
     monkeypatch.setattr(desktop_app.webbrowser, "open", opened.append)
     assert desktop_app.main([argument, "--port", "18888"]) == 0
     assert bool(opened) is opens_browser
+
+
+# ---------- 关闭最小化到托盘 ----------
+class _FakeTray:
+    def __init__(self, window, log, on_quit):
+        self.window = window
+        self.log = log
+        self.on_quit_cb = on_quit
+        self.hide_calls = 0
+        self.stop_calls = 0
+
+    def start(self):
+        return True
+
+    def hide_to_tray(self):
+        self.hide_calls += 1
+
+    def stop(self):
+        self.stop_calls += 1
+
+
+def test_tray_enabled_env_switch(monkeypatch):
+    import os
+
+    import desktop_app
+
+    if os.name != "nt":
+        pytest.skip("托盘仅 Windows 启用")
+    monkeypatch.delenv("DOCFLOW_TRAY", raising=False)
+    assert desktop_app.tray_enabled() is True
+    for value in ("0", "false", "OFF", "no"):
+        monkeypatch.setenv("DOCFLOW_TRAY", value)
+        assert desktop_app.tray_enabled() is False
+    monkeypatch.setenv("DOCFLOW_TRAY", "1")
+    assert desktop_app.tray_enabled() is True
+
+
+def test_closing_window_hides_to_tray_and_tray_quit_exits(fake_webview, monkeypatch):
+    import desktop_app
+
+    monkeypatch.delenv("DOCFLOW_TRAY", raising=False)
+    trays: list[_FakeTray] = []
+    bridges = []
+    base_bridge = desktop_app.Bridge
+
+    class TrackBridge(base_bridge):
+        def __init__(self, log):
+            super().__init__(log)
+            bridges.append(self)
+
+    def fake_create_tray(window, log, on_quit):
+        tray = _FakeTray(window, log, on_quit)
+        trays.append(tray)
+        return tray
+
+    monkeypatch.setattr(desktop_app, "Bridge", TrackBridge)
+    monkeypatch.setattr(desktop_app, "create_tray", fake_create_tray)
+
+    win = fake_webview  # 占位，下面用 sys.modules 里的真实 start
+    mod = sys.modules["webview"]
+
+    def start(*args, **kwargs):
+        w = mod.windows[0]
+        w.events.loaded.fire()
+        # 点右上角关闭：closing 返回 False → 窗口不关闭，改由托盘隐藏
+        assert w.events.closing.fire() == [False]
+        assert w.destroyed is False
+        assert trays[0].hide_calls == 1
+        # 托盘「打开主界面」
+        trays[0].window.show()
+        trays[0].window.restore()
+        assert w.shown is True and w.restored is True
+        # 托盘「退出 DocFlow」：放行 closing 并真正销毁窗口
+        trays[0].on_quit_cb()
+        assert w.destroyed is True
+        assert w.closing_results == [None]
+
+    monkeypatch.setattr(mod, "start", start)
+    closed_called = []
+    server = _FakeServer()
+    assert desktop_app.run_window("http://127.0.0.1:9", desktop_app.Log(None), server,
+                                  on_close=lambda: closed_called.append(1)) == 0
+    assert len(trays) == 1 and trays[0].stop_calls >= 1
+    assert server.stopped is True
+    assert closed_called == [1]
+    # 桥接对象的 _quit_hook 必须以下划线开头，且退出按钮要走真正退出
+    assert len(bridges) == 1
+    assert crawl(bridges[0]) == []
+
+
+def test_bridge_quit_uses_hook_when_present(monkeypatch):
+    import desktop_app
+
+    bridge = desktop_app.Bridge(desktop_app.Log(None))
+    hit = threading.Event()
+    bridge._quit_hook = hit.set
+    assert bridge.quit() == {"ok": True}
+    assert hit.wait(2)
+    assert crawl(bridge) == []
+
+
+def test_tray_start_failure_falls_back_quietly(monkeypatch, capsys):
+    import desktop_app
+
+    class BrokenIcon:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("no tray")
+
+    broken = types.SimpleNamespace(Icon=BrokenIcon, Menu=lambda *a: None, MenuItem=lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "pystray", broken)
+    assert desktop_app.create_tray(_FakeWindow(), desktop_app.Log(None), lambda: None) is None
+    assert "系统托盘初始化失败" in capsys.readouterr().out

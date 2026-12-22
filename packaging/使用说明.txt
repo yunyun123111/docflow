@@ -1,4 +1,4 @@
-DocFlow 文流 · 智能文档整理（便携版 v2.9.0）
+﻿DocFlow 文流 · 智能文档整理（便携版 v2.9.1）
 ================================================
 
 免安装：整个文件夹拷到任意位置（U 盘、桌面、D 盘均可），双击 DocFlow.exe 就能用。
@@ -21,10 +21,16 @@ DocFlow.exe --serve        只跑服务（适合后台 / 开机自启）
 DocFlow.exe --lan          局域网共享给同事，首次自动生成访问密码并打印
 DocFlow.exe --port 8123    换端口（默认 8000，注意别和旧版同时占 8000）
 
+窗口怎么关
+点右上角关闭按钮不会退出程序，而是最小化到系统托盘继续后台运行（整理任务不会被打断）。
+要恢复窗口：单击托盘里的 DocFlow 图标（或再双击一次 DocFlow.exe）；要真正退出：右键托盘图标 →「退出 DocFlow」。
+不想用托盘：先 set DOCFLOW_TRAY=0 再启动，关闭窗口即退出。
+
 环境变量（进阶，先 set 再启动）
 DOCFLOW_HOME=D:\DocFlowData   换数据目录
 DOCFLOW_PORT / DOCFLOW_HOST   指定端口 / 监听地址
 DOCFLOW_SHELL=browser         强制用浏览器界面，不用原生窗口
+DOCFLOW_TRAY=0                关闭「关闭窗口最小化到托盘」，恢复关闭即退出
 DOCFLOW_DEBUG=1               打开开发者工具
 DOCFLOW_WEBVIEW_FLAGS=--disable-gpu   远程桌面或无显卡虚拟机上窗口画不出来时用
 如果原生窗口出现白屏，关闭窗口后双击同目录“兼容模式启动.bat”，使用软件渲染启动。

@@ -46,9 +46,20 @@ _COMPANY_BRANCH_RE = re.compile(r"(?:分行|支行|分公司|支公司|办事处
 _COMPANY_REGION_RE = re.compile(r"[（(][^（）()]{1,12}[)）]")
 _CN_DATE_RE = re.compile(r"^\s*(\d{4})\s*[-/.年_]\s*(\d{1,2})\s*[-/.月_]\s*(\d{1,2})?")
 # 标题位开头残留的日期串：扫描件原名常是 20260305_xxx，日期已单独成段就别再拖进标题
-_LEADING_DATE_RE = re.compile(r"^\s*(?:20\d{2}[-/年._]?\d{1,2}[-/月._]?\d{1,2}|20\d{6})\s*[_\-.\s]*")
+_LEADING_DATE_RE = re.compile(r"^\s*(?:20\d{2}[-/年._]?\d{1,2}[-/月._]?\d{1,2}日?|20\d{6})\s*[_\-.\s]*")
 _EXT_RESIDUE_RE = re.compile(
     r"\.(pdf|jpe?g|png|gif|bmp|tiff?|webp|docx?|xlsx?|pptx?|txt|csv|ofd)(-\d+)?\s*$", re.I)
+# 扫描 App 自动起的名字：「扫描全能王 2026-12-10 16.36」既没有业务标题，
+# 还会把 App 名和拍摄时间拖进文件名；去掉这些噪声后标题位为空就自动跳过该段。
+_SCANNER_PREFIX_RE = re.compile(
+    r"^\s*(?:扫描全能王|全能扫描王|夸克扫描王|扫描王|CamScanner)\s*[_\-.\s]*", re.I)
+_TITLE_DATETIME_RE = re.compile(
+    r"(?<!\d)20\d{2}\s*[-/.年_]\s*\d{1,2}\s*[-/.月_]\s*\d{1,2}(?:\s*日)?"
+    r"|(?<!\d)\d{1,2}[:：]\d{2}(?:[:：]\d{2})?(?!\d)"
+    r"|(?:^|\s)(?:[01]?\d|2[0-3])\.[0-5]\d(?:\.\d{2})?(?!\d)")
+# 扫描件常见的「纯时间戳」标题：去掉日期时间后只剩这些就算没有标题
+_SCANNER_STEM_RE = re.compile(
+    r"^(?:扫描全能王|全能扫描王|夸克扫描王|扫描王|CamScanner|img|image|scan)[_\-\s]*\d*$", re.I)
 
 
 def company_short(value: str) -> str:
@@ -105,10 +116,17 @@ def _title_value(original: str, contract_no: str, used: tuple = ()) -> str:
     for v in used:
         if v and v in t:
             t = t.replace(v, "")
+    # 扫描 App 名/开头日期都是「系统自动起的名字」的信号；这种文件名里成串的日期时间
+    # 不是业务标题，才清掉。普通业务名里的「12.09」这类数字要保持原样。
+    auto_name = bool(_SCANNER_PREFIX_RE.match(t) or _LEADING_DATE_RE.match(t))
     t = _LEADING_DATE_RE.sub("", t)
-    t = t.strip(" _.-（）()【】")
     t = _EXT_RESIDUE_RE.sub("", t).strip(" _.-")
-    if not t or re.fullmatch(r"(?:pdf|jpg|jpeg|png|gif|bmp|webp|tiff|docx?|xlsx?|pptx?|txt|csv|pdf-\d+|\d+)[- _]?\d*", t, re.I):
+    t = _SCANNER_PREFIX_RE.sub("", t)
+    if auto_name:
+        t = _TITLE_DATETIME_RE.sub(" ", t)
+    t = re.sub(r"\s+", " ", t).strip(" _.-（）()【】")
+    if (not t or _SCANNER_STEM_RE.match(t)
+            or re.fullmatch(r"(?:pdf|jpg|jpeg|png|gif|bmp|webp|tiff|docx?|xlsx?|pptx?|txt|csv|pdf-\d+|\d+)[- _]?\d*", t, re.I)):
         return ""
     return t
 

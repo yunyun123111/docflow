@@ -6,7 +6,8 @@ r"""DocFlow 桌面版启动器：双击 DocFlow.exe 就是一个原生窗口应�
 2. 用 pywebview（系统 WebView2）打开原生窗口；缺依赖或创建失败时自动回退为浏览器模式。
 3. 单实例：再次双击会直接打开已有实例的窗口地址，不重复起服务。
 4. 数据目录：打包后在 %LOCALAPPDATA%\DocFlow（换 exe、升级都不丢数据）；源码运行在项目 data/。
-5. 关闭窗口即停止服务并干净退出。
+5. 关闭窗口默认最小化到系统托盘继续后台运行，托盘菜单可打开主界面或真正退出；
+   设 DOCFLOW_TRAY=0 可恢复「关闭窗口即退出」的旧行为。
 
 命令行：
     DocFlow.exe                 桌面窗口（默认）
@@ -361,12 +362,142 @@ class Bridge:
         return {"ok": True}
 
     def _close(self) -> None:
+        hook = getattr(self, "_quit_hook", None)
+        if callable(hook):
+            hook()
+            return
         try:
             win = self._win()
             if win:
                 win.destroy()
         except Exception:
             os._exit(0)
+
+
+# ---------------- 系统托盘 ----------------
+def tray_enabled() -> bool:
+    """Windows 原生窗口默认启用「关闭到托盘」；DOCFLOW_TRAY=0/false/off 可关掉。"""
+    if os.name != "nt":
+        return False
+    raw = os.environ.get("DOCFLOW_TRAY", "").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _tray_image():
+    """托盘图标：优先用随包的 app.png，缺失时就地画一个简单的蓝底图标。"""
+    from PIL import Image, ImageDraw
+
+    candidates: list[Path] = []
+    try:
+        from backend.config import BASE_DIR, RES_DIR
+
+        candidates += [Path(RES_DIR) / "app.png", Path(RES_DIR) / "packaging" / "app.png",
+                       Path(BASE_DIR) / "packaging" / "app.png"]
+    except Exception:  # noqa: BLE001
+        pass
+    if IS_FROZEN:
+        candidates.append(Path(sys.executable).resolve().parent / "_internal" / "app.png")
+    candidates.append(Path(__file__).resolve().parent / "packaging" / "app.png")
+    for path in candidates:
+        try:
+            if path.is_file():
+                img = Image.open(path).convert("RGBA")
+                img.thumbnail((64, 64))
+                return img
+        except Exception:  # noqa: BLE001
+            pass
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((4, 4, 60, 60), radius=12, fill=(37, 99, 235, 255))
+    draw.rectangle((18, 16, 27, 48), fill="white")
+    draw.pieslice((18, 16, 48, 48), start=-90, end=90, fill="white")
+    draw.rectangle((40, 46, 48, 48), fill=(37, 99, 235, 255))
+    return img
+
+
+class TrayController:
+    """系统托盘：关闭按钮隐藏窗口到托盘，托盘菜单负责恢复窗口和真正退出。"""
+
+    def __init__(self, window: Any, log: Log, on_quit: Any) -> None:
+        self.window = window
+        self.log = log
+        self.on_quit = on_quit
+        self._icon: Any = None
+        self._lock = threading.Lock()
+        self._stopped = False
+
+    def start(self) -> bool:
+        try:
+            import pystray
+
+            self._icon = pystray.Icon(
+                "docflow",
+                _tray_image(),
+                "DocFlow 文流",
+                menu=pystray.Menu(
+                    pystray.MenuItem("打开主界面", self._on_show, default=True),
+                    pystray.MenuItem("退出 DocFlow", self._on_quit),
+                ),
+            )
+            self._icon.run_detached()
+            return True
+        except Exception as e:  # noqa: BLE001
+            self._icon = None
+            self.log(f"系统托盘初始化失败，关闭窗口仍将直接退出：{e}")
+            return False
+
+    def _show_window(self) -> None:
+        try:
+            self.window.show()
+            self.window.restore()
+        except Exception as e:  # noqa: BLE001
+            self.log(f"从托盘恢复窗口失败：{e}")
+
+    def _on_show(self, icon: Any = None, item: Any = None) -> None:
+        threading.Thread(target=self._show_window, name="tray-show", daemon=True).start()
+
+    def show(self) -> None:
+        """供测试与外部调用的同步恢复入口。"""
+        self._show_window()
+
+    def hide_to_tray(self) -> None:
+        """关闭事件触发时调用：等关闭动作被取消后再把窗口藏起来，避免和 WinForms 关闭流程打架。"""
+        def _hide() -> None:
+            time.sleep(0.05)
+            try:
+                self.window.hide()
+            except Exception as e:  # noqa: BLE001
+                self.log(f"隐藏到托盘失败：{e}")
+                return
+            try:
+                if self._icon is not None:
+                    self._icon.notify("DocFlow 仍在后台运行，点击托盘图标可恢复窗口", "DocFlow")
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=_hide, name="tray-hide", daemon=True).start()
+
+    def _on_quit(self, icon: Any = None, item: Any = None) -> None:
+        self.stop()
+        threading.Thread(target=self.on_quit, name="tray-quit", daemon=True).start()
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+        icon, self._icon = self._icon, None
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def create_tray(window: Any, log: Log, on_quit: Any) -> TrayController | None:
+    """工厂：方便测试替换；托盘不可用时返回 None，行为退回「关闭即退出」。"""
+    tray = TrayController(window, log, on_quit)
+    return tray if tray.start() else None
 
 
 # ---------------- 主流程 ----------------
@@ -422,31 +553,35 @@ def _focus_process_window(target_pid: int) -> bool:
     try:
         user32 = ctypes.windll.user32
         enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-        matched: list[int] = []
+        matched: list[tuple[bool, int]] = []
 
         def _cb(hwnd, _lparam):
             pid = ctypes.c_ulong()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value == target_pid and user32.IsWindowVisible(hwnd):
+            if pid.value == target_pid and user32.IsWindow(hwnd):
                 length = user32.GetWindowTextLengthW(hwnd)
                 if length > 0:
                     buf = ctypes.create_unicode_buffer(length + 1)
                     user32.GetWindowTextW(hwnd, buf, length + 1)
                     if "DocFlow" in buf.value:
-                        matched.append(hwnd)
-                        return False
+                        visible = bool(user32.IsWindowVisible(hwnd))
+                        matched.append((visible, hwnd))
+                        if visible:
+                            return False
             return True
 
         user32.EnumWindows(enum_proc(_cb), 0)
         if not matched:
             return False
-        hwnd = matched[0]
+        visible = [hwnd for is_visible, hwnd in matched if is_visible]
+        # 窗口可能被收进系统托盘（Hide 后 IsWindowVisible=False），二次双击也要能拉回来
+        hwnd = visible[0] if visible else matched[0][1]
         try:
             user32.AllowSetForegroundWindow(target_pid)
         except Exception:  # noqa: BLE001
             pass
         SW_RESTORE = 9
-        if user32.IsIconic(hwnd):
+        if user32.IsIconic(hwnd) or not user32.IsWindowVisible(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
         user32.SetForegroundWindow(hwnd)
         return True
@@ -824,6 +959,31 @@ def run_window(url: str, log: Log, server: Server, defer_start: bool = False,
         _record_window_failure(log, "窗口创建失败")
         return _start_server_then_browser(url, log, server) if defer_start else browser_mode(url, log, server)
 
+    tray: TrayController | None = None
+    quitting = threading.Event()
+
+    def _really_quit() -> None:
+        """真正退出：放行关闭拦截并销毁窗口，让 webview.start 返回后走正常清理。"""
+        quitting.set()
+        if tray is not None:
+            tray.stop()
+        try:
+            window.destroy()
+        except Exception:  # noqa: BLE001
+            os._exit(0)
+
+    def _on_closing() -> bool | None:
+        if quitting.is_set() or tray is None:
+            return None
+        tray.hide_to_tray()
+        return False
+
+    if tray_enabled():
+        tray = create_tray(window, log, _really_quit)
+        if tray is not None:
+            window.events.closing += _on_closing
+            bridge._quit_hook = _really_quit
+
     if defer_start:
         def _bootstrap() -> None:
             server.start()
@@ -860,11 +1020,15 @@ def run_window(url: str, log: Log, server: Server, defer_start: bool = False,
         log(f"原生窗口启动异常，回退浏览器模式：{e}")
         log(traceback.format_exc())
         closed.set()
+        if tray is not None:
+            tray.stop()
         _record_window_failure(log, "窗口启动异常")
         if defer_start and not server.thread:
             return _start_server_then_browser(url, log, server)
         return browser_mode(url, log, server)
     closed.set()
+    if tray is not None:
+        tray.stop()
     if on_close:
         try:
             on_close()
